@@ -65,6 +65,7 @@ The next edit covers one line of the open file, or the other uses of a renamed n
 | Provider | API key | Notes |
 | --- | --- | --- |
 | OpenAI | Yes | Pick a small, fast model. |
+| ChatGPT plan | No | Sign in with an eligible ChatGPT account and select one of its available models. Supports code and prose inline suggestions. |
 | Anthropic (Claude) | Yes | A Haiku-class model is a good fit. |
 | OpenRouter | Yes | One key, many models. |
 | Ollama | No | Runs on your computer: free and private. Uses Ollama's own API, which fills in the middle of code, so pick a code model such as `qwen2.5-coder`. Start Ollama first. |
@@ -76,7 +77,15 @@ The next edit covers one line of the open file, or the other uses of a renamed n
 
 **Two ways to ask.** Chat providers (OpenAI, Anthropic, OpenRouter, the *Other* options) are told to answer with only the code to insert. Ollama and Mistral are given the text before and the text after the cursor as separate fields and fill the gap themselves, which is what they are trained for.
 
-**Speed matters more than size.** A suggestion that takes longer than 1.8 seconds arrives after you have moved on, so the plugin drops it. Choose a small, fast model. The panel pre-fills a sensible one for each provider.
+**Inline completion timeout.** In the Autocomplete panel, open **Provider settings**, enter a whole number in **Inline completion timeout (ms)**, and press **Save timeout**. The default is 1800 ms. You can enter any value from 1000 to 60000, for example `10000` for 10 seconds. The next inline completion request uses the new limit, regardless of provider. Continuing to type or moving the cursor can still make a pending suggestion stale.
+
+### Use your ChatGPT plan
+
+In the desktop Autocomplete panel, select **ChatGPT plan**. Press **Continue with ChatGPT**, open the authorization page, and approve plan usage. Return to Orca, choose a connected account and a model, then press **Save and test**. The panel switches providers after the test passes. Eligible requests use your ChatGPT plan, and credentials are stored in Orca's encrypted secrets.
+
+To sign in again, select your saved account and press **Continue with ChatGPT**. Use **Add account or workspace** for a new connection. If your account has several saved authorizations, choose the one you want under **Saved authorization**.
+
+If the plan reaches a usage limit, the plugin pauses automatic requests for that account. Open **Manage usage** to check the limit. Press **Retry and test** when ready. A successful test resumes suggestions. [ChatGPT plan usage](https://developers.openai.com/siwc/token-sharing-open-source)
 
 ## The status bar
 
@@ -146,7 +155,7 @@ O Orca mostra o que o plugin pede e um *fingerprint*. Para aceitar, rode o mesmo
 
 **Ainda não existe.** Acompanhar uma mudança em **outros arquivos**, contexto do projeto inteiro para a IA, completar a partir de JSON Schema ou de esquema de banco, gerar um `switch` a partir de um tipo e montar uma expressão a partir do tipo que o ponto pede não entram nesta versão. A próxima edição é desenhada pelo próprio plugin, e não pela API de edição em linha do Monaco, que nesta versão é experimental, mostra uma edição só e foi incorporada à API padrão depois.
 
-**Provedores.** OpenAI, Anthropic, OpenRouter, Mistral / Codestral, Ollama e qualquer API compatível com OpenAI ou Anthropic. O Ollama e a Mistral recebem o texto antes e o texto depois do cursor e preenchem o trecho do meio; os demais respondem como chat. Use um modelo pequeno e rápido: uma sugestão que passa de 1,8 s é descartada.
+**Provedores.** OpenAI, Anthropic, OpenRouter, Mistral / Codestral, Ollama e qualquer API compatível com OpenAI ou Anthropic. O Ollama e a Mistral recebem o texto antes e o texto depois do cursor e preenchem o trecho do meio; os demais respondem como chat. Para mudar o tempo de espera, abra **Configurações do provedor**, digite um valor inteiro entre 1000 e 60000 em **Tempo limite das sugestões (ms)** e toque em **Salvar tempo limite**. O padrão é 1800 ms e o ajuste vale para todos os provedores.
 
 **Estatísticas.** O painel mostra, para o modelo em uso, quantas sugestões foram mostradas, aceitas (inteiras ou por palavra), mantidas após 30 s, removidas depois, tardias, e o tempo de resposta. Tudo fica só no seu computador, e **Limpar estatísticas** zera.
 

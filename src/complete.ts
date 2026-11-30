@@ -263,20 +263,32 @@ export async function complete(
   signal: AbortSignal,
   fetchImpl: FetchLike = fetch
 ): Promise<string> {
-  // Why here: every request to a provider goes through this function.
+  return completeFrom(ctx, async () => {
+    const { url, init } = buildRequest(provider, ctx)
+    const response = await fetchImpl(url, { ...init, signal })
+    if (!response.ok) {
+      // Why status only: the body can echo the prompt, which holds the person's code.
+      throw new ProviderHttpError(response.status)
+    }
+    return extractText(provider.format, await response.json())
+  })
+}
+
+export function completeWithPlan(
+  ctx: CompletionContext,
+  respond: (system: string, user: string) => Promise<string>
+): Promise<string> {
+  return completeFrom(ctx, () => respond(isProse(ctx.languageId) ? PROSE_SYSTEM_PROMPT : SYSTEM_PROMPT, buildUserPrompt(ctx)))
+}
+
+async function completeFrom(ctx: CompletionContext, request: () => Promise<string>): Promise<string> {
   const before = ctx.prefix.slice(-(PREFIX_CHARS + SECRET_MARGIN_CHARS))
   const after = ctx.suffix.slice(0, SUFFIX_CHARS + SECRET_MARGIN_CHARS)
   // The related declarations are sent too, so they are checked like the rest.
   if (findSecretAround(before, after, `${ctx.path}\n${ctx.related ?? ''}`)) {
     return ''
   }
-  const { url, init } = buildRequest(provider, ctx)
-  const response = await fetchImpl(url, { ...init, signal })
-  if (!response.ok) {
-    // Why status only: the body can echo the prompt, which holds the person's code.
-    throw new ProviderHttpError(response.status)
-  }
-  const raw = extractText(provider.format, await response.json())
+  const raw = await request()
   if (looksInjected(raw)) {
     return ''
   }

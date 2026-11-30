@@ -2,6 +2,7 @@
 // It also tells the worker what became of each suggestion (shown, accepted, kept ...) for the
 // statistics in the panel; that stays on this computer.
 import type * as Monaco from 'monaco-editor/esm/vs/editor/edcore.main'
+import { MAX_COMPLETION_TIMEOUT_MS } from '../../src/status.ts'
 import { trackAcceptance, type TrackedModel } from './acceptance.ts'
 import { contextAround } from './edits.ts'
 import { Pacer } from './pacing.ts'
@@ -103,7 +104,10 @@ export function registerInlineAi(
       const { prefix, suffix } = contextAround(around, cursor - windowStart, PREFIX_MAX_CHARS, SUFFIX_MAX_CHARS)
       let answer
       try {
-        answer = await orca.plugin.request('completion.ask', { path: filePath(), languageId: model.getLanguageId(), prefix, suffix })
+        answer = await orca.plugin.request('completion.ask', { path: filePath(), languageId: model.getLanguageId(), prefix, suffix }, {
+          // Give the worker time to read settings and return after its own deadline.
+          timeoutMs: MAX_COMPLETION_TIMEOUT_MS + 5000
+        })
       } catch {
         // Why: the status item already says what is wrong; a failed request just offers nothing.
         return { items: [] }

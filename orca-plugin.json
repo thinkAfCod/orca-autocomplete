@@ -64,9 +64,18 @@
       {
         "key": "model",
         "title": "Model",
-        "description": "A fast model works best: answers slower than 1.8 seconds are dropped. Change it in the Autocomplete panel.",
+        "description": "Change the model in the Autocomplete panel.",
         "type": "string",
         "default": "gpt-4o-mini"
+      },
+      {
+        "key": "completionTimeoutMs",
+        "title": "Inline completion timeout (ms)",
+        "description": "How long to wait for an inline completion. Also available under Provider settings in the Autocomplete panel.",
+        "type": "integer",
+        "default": 1800,
+        "minimum": 1000,
+        "maximum": 60000
       },
       {
         "key": "maxTokens",

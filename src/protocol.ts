@@ -19,6 +19,10 @@ declare module 'orca' {
   export type StatusState = 'on' | 'off' | 'setup' | 'slow' | 'error'
   /** How a provider is asked; see ProviderFormat in src/complete.ts. */
   export type ProviderFormatName = 'openai' | 'anthropic' | 'ollama' | 'mistral-fim'
+  export type PlanChoice = { profileId: string; model: string }
+  export type PlanProfile = { id: string; label: string; ready: boolean; accountKey?: string }
+  export type PlanModel = { id: string; label: string }
+  export type PlanStatus = { profiles: PlanProfile[]; active: PlanChoice | null; paused: boolean }
   export type StatsSnapshot = {
     model: string
     /** When counting started (ms since 1970). */
@@ -40,6 +44,7 @@ declare module 'orca' {
     state: StatusState
     /** Milliseconds the last suggestion took, null before the first one. */
     lastMs: number | null
+    lastTimeoutMs?: number
     /** Suggestions shown since Orca started. */
     suggested: number
     /** One sentence about the last failure, already in the person's language. */
@@ -52,6 +57,14 @@ declare module 'orca' {
   }
 
   interface PluginRequests {
+    'plan.status': { input: Record<string, never>; output: PlanStatus }
+    'plan.login': { input: { profileId?: string }; output: { url?: string; message?: string } }
+    'plan.loginStatus': { input: Record<string, never>; output: { pending: boolean; profileId?: string; message?: string } }
+    'plan.cancelLogin': { input: Record<string, never>; output: Record<string, never> }
+    'plan.disconnect': { input: { profileId: string }; output: { message?: string } }
+    'plan.models': { input: { profileId: string }; output: { models: PlanModel[]; message?: string } }
+    'plan.activate': { input: PlanChoice; output: { ok: boolean; message: string; ms: number | null } }
+    'plan.activateApi': { input: Record<string, never>; output: { ok: boolean; message: string; ms: number | null } }
     'status.get': { input: Record<string, never>; output: StatusSnapshot }
     /** Stores the key in the plugin's encrypted secrets; an empty string removes it. */
     'key.set': { input: { key: string }; output: { hasKey: boolean } }
@@ -123,6 +136,7 @@ declare module 'orca' {
     }
   }
   interface PluginPanelEvents {
+    'plan.changed': Record<string, never>
     'status.changed': StatusSnapshot
     'editor.settings.changed': { settings: OrcaEditorSettings | null }
     'lsp.diagnostics': { docId: string; diagnostics: unknown[] }

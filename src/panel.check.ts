@@ -20,6 +20,11 @@ const longList = {
   models: Array.from({ length: 40 }, (_, i) => `provider/model-${String(i + 1).padStart(2, '0')}`).concat(['provider/fast-mini'])
 }
 
+const plan = {
+  'plan.status': { profiles: [], active: null, paused: false },
+  'plan.loginStatus': { pending: false }
+}
+
 function snapshot(fields: Record<string, unknown>) {
   return {
     state: 'on',
@@ -37,19 +42,20 @@ function snapshot(fields: Record<string, unknown>) {
 export default defineCheck({
   'first-run': {
     settings: openai,
-    requests: { 'status.get': snapshot({ state: 'setup', hasKey: false }), 'models.list': modelList }
+    requests: { ...plan, 'status.get': snapshot({ state: 'setup', hasKey: false }), 'models.list': modelList }
   },
   ready: {
     settings: openai,
-    requests: { 'status.get': snapshot({ lastMs: 612, suggested: 14 }), 'models.list': modelList }
+    requests: { ...plan, 'status.get': snapshot({ lastMs: 612, suggested: 14 }), 'models.list': modelList }
   },
   slow: {
     settings: openai,
-    requests: { 'status.get': snapshot({ state: 'slow', lastMs: 612, suggested: 14 }), 'models.list': modelList }
+    requests: { ...plan, 'status.get': snapshot({ state: 'slow', lastMs: 612, suggested: 14 }), 'models.list': modelList }
   },
   failed: {
     settings: openai,
     requests: {
+      ...plan,
       'status.get': snapshot({
         state: 'error',
         reason: 'The provider rejected the key. Check it and press Save and test.'
@@ -60,6 +66,7 @@ export default defineCheck({
   'pick-model': {
     settings: { ...openai, baseUrl: 'http://localhost:11434/v1', model: 'qwen2.5-coder:1.5b' },
     requests: {
+      ...plan,
       'status.get': snapshot({ state: 'setup', host: 'localhost:11434', model: 'qwen2.5-coder:1.5b', hasKey: false, destination: 'none' }),
       'models.list': {
         ok: true,
@@ -71,6 +78,7 @@ export default defineCheck({
   'short-list-with-use': {
     settings: openai,
     requests: {
+      ...plan,
       'status.get': snapshot({ lastMs: 612, suggested: 14 }),
       'models.list': modelList,
       'models.usage': { usage: { 'gpt-4o-mini': { ms: 612, uses: 14 }, 'gpt-4.1-mini': { ms: 540, uses: 5 } } }
@@ -79,6 +87,7 @@ export default defineCheck({
   'long-list': {
     settings: { ...openai, format: 'openai', baseUrl: 'https://openrouter.ai/api/v1', model: 'provider/fast-mini' },
     requests: {
+      ...plan,
       'status.get': snapshot({ host: 'openrouter.ai', model: 'provider/fast-mini' }),
       'models.list': longList
     }
@@ -86,6 +95,7 @@ export default defineCheck({
   'with-statistics': {
     settings: openai,
     requests: {
+      ...plan,
       'status.get': snapshot({ lastMs: 480, suggested: 120 }),
       'models.list': modelList,
       'stats.get': {
@@ -97,6 +107,18 @@ export default defineCheck({
   },
   off: {
     settings: { ...openai, enabled: false },
-    requests: { 'status.get': snapshot({ state: 'off', lastMs: 612, suggested: 14, destination: 'none' }) }
+    requests: { ...plan, 'status.get': snapshot({ state: 'off', lastMs: 612, suggested: 14, destination: 'none' }) }
+  },
+  'chatgpt-plan-paused': {
+    settings: openai,
+    requests: {
+      ...plan,
+      'plan.status': {
+        profiles: [{ id: 'personal', label: 'Personal account', ready: true }],
+        active: { profileId: 'personal', model: 'plan-model' },
+        paused: true
+      },
+      'status.get': snapshot({ state: 'error', model: 'plan-model', destination: 'none', hasKey: false })
+    }
   }
 })

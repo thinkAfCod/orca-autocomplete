@@ -25,10 +25,12 @@ const keyedSettings: Json = { ...baseSettings, baseUrl: 'https://api.openai.com/
 async function mountWorker(
   initial: Json = baseSettings,
   secrets: Record<string, string> = {},
-  locale = 'en-US'
+  locale = 'en-US',
+  initialStorage: Json = {},
+  beforeStoreSet?: (key: string, value: unknown) => Promise<void>
 ) {
   const settings = { ...initial }
-  const store = new Map<string, unknown>([['locale', locale]])
+  const store = new Map<string, unknown>([['locale', locale], ...Object.entries(initialStorage)])
   const handlers = new Map<string, (input: Json) => Promise<unknown>>()
   const commands = new Map<string, () => Promise<unknown>>()
   const statusUpdates: Json[] = []
@@ -58,7 +60,10 @@ async function mountWorker(
     },
     storage: {
       get: async (key: string) => store.get(key) ?? null,
-      set: async (key: string, value: unknown) => void store.set(key, value),
+      set: async (key: string, value: unknown) => {
+        await beforeStoreSet?.(key, value)
+        store.set(key, value)
+      },
       delete: async (key: string) => void store.delete(key),
       onDidChange: () => disposable
     },
@@ -121,6 +126,105 @@ function stubFetch(status: number, body: unknown): () => void {
     globalThis.fetch = real
   }
 }
+
+const planProfileId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+const planChoice = { profileId: planProfileId, model: 'plan-model' }
+
+async function mountPlanWorker(active: typeof planChoice | null = null, paused: string[] = [], beforeStoreSet?: (key: string, value: unknown) => Promise<void>) {
+  return mountWorker(baseSettings, {
+    [`chatgpt.profile.${planProfileId}`]: JSON.stringify({
+      client: 'issued-client', subject: 'signed-in-user', access: 'test-access',
+      scopes: ['chatgpt.tokens.use.direct'], expires: Date.now() + 3600_000
+    })
+  }, 'en-US', {
+    'chatgpt.profiles': [{ id: planProfileId, label: 'Signed-in ChatGPT account', ready: false }],
+    chatgptPlanSelection: { active, paused }
+  }, beforeStoreSet)
+}
+
+function planEvents(...events: Json[]): Response {
+  return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''), {
+    headers: { 'content-type': 'text/event-stream' }
+  })
+}
+
+function planAnswer(text: string): Response {
+  return planEvents({ type: 'response.output_text.delta', delta: text }, { type: 'response.completed', response: { status: 'completed' } })
+}
+
+test('a ChatGPT model must pass a test before replacing the saved API provider', async (t) => {
+  t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
+    if (url.endsWith('/chat/completions')) return Response.json({ choices: [{ message: { content: 'existingAnswer' } }] })
+    assert.equal(url, 'https://api.openai.com/v1/responses')
+    assert.equal(new Headers(options.headers).get('authorization'), 'Bearer test-access')
+    const { model, instructions } = JSON.parse(String(options.body))
+    if (model === 'bad-model') return new Response(null, { status: 403 })
+    return planAnswer(instructions.includes('continue a text') ? 'a prose suggestion' : 'planAnswer')
+  })
+  const worker = await mountPlanWorker()
+  assert.equal((await worker.request('plan.activate', { ...planChoice, model: 'bad-model' }) as Json).ok, false)
+  assert.equal((await worker.request('plan.status') as Json).active, null)
+  assert.equal((await worker.fire(asked)).suggestion, 'existingAnswer')
+  assert.equal((await worker.request('plan.activate', planChoice) as Json).ok, true)
+  assert.deepEqual((await worker.request('plan.status') as Json).active, planChoice)
+  assert.equal((await worker.fire(asked)).suggestion, 'planAnswer')
+  assert.equal((await worker.fire({ ...asked, languageId: 'markdown', prefix: 'This is ' })).suggestion, 'a prose suggestion')
+  worker.settings.nextEdit = true
+  assert.deepEqual(await worker.request('edits.predict', predictInput), { edit: null })
+})
+
+test('an account stays paused across worker restarts until a manual test succeeds', async (t) => {
+  let limited = true
+  const fetchMock = t.mock.method(globalThis, 'fetch', async () => limited
+    ? planEvents({ type: 'response.failed', response: { error: { code: 'subscription_sharing_usage_limit_exceeded' } } })
+    : planAnswer('restored'))
+  const worker = await mountPlanWorker(planChoice)
+  assert.equal((await worker.fire(asked)).suggestion, '')
+  assert.deepEqual(worker.store.get('chatgptPlanSelection'), { active: planChoice, paused: [planProfileId] })
+  assert.equal((await worker.request('status.get') as Json).destination, 'none')
+  const reopened = await mountPlanWorker(planChoice, [planProfileId])
+  assert.equal((await reopened.fire(asked)).suggestion, '')
+  assert.equal(fetchMock.mock.callCount(), 1)
+  assert.equal((await reopened.request('plan.activate', planChoice) as Json).ok, false)
+  assert.equal((await reopened.request('plan.status') as Json).paused, true)
+  limited = false
+  assert.equal((await reopened.request('plan.activate', planChoice) as Json).ok, true)
+  assert.equal((await reopened.request('plan.status') as Json).paused, false)
+  assert.equal((await reopened.fire(asked)).suggestion, 'restored')
+})
+
+test('a failed API connection test keeps the active ChatGPT selection', async (t) => {
+  let healthy = false
+  t.mock.method(globalThis, 'fetch', async () => healthy
+    ? Response.json({ choices: [{ message: { content: 'legacy' } }] })
+    : new Response(null, { status: 503 }))
+  const worker = await mountPlanWorker(planChoice)
+  assert.equal((await worker.request('plan.activateApi') as Json).ok, false)
+  assert.deepEqual((await worker.request('plan.status') as Json).active, planChoice)
+  healthy = true
+  assert.equal((await worker.request('plan.activateApi') as Json).ok, true)
+  assert.equal((await worker.request('plan.status') as Json).active, null)
+})
+
+test('a superseded candidate cannot become active while its selection is being saved', async (t) => {
+  const saving = Promise.withResolvers<void>()
+  const allowSave = Promise.withResolvers<void>()
+  t.mock.method(globalThis, 'fetch', async (url: string) => url.endsWith('/responses')
+    ? planAnswer('candidate') : new Response(null, { status: 503 }))
+  const worker = await mountPlanWorker(null, [], async (key, value) => {
+    if (key !== 'chatgptPlanSelection' || !(value as Json).active) return
+    saving.resolve()
+    await allowSave.promise
+  })
+  const candidate = worker.request('plan.activate', planChoice)
+  await saving.promise
+  const newer = await worker.request('plan.activateApi') as Json
+  allowSave.resolve()
+  assert.equal(newer.ok, false)
+  assert.equal((await candidate as Json).ok, false)
+  assert.equal((await worker.request('plan.status') as Json).active, null)
+  assert.deepEqual(worker.store.get('chatgptPlanSelection'), { active: null, paused: [] })
+})
 
 test('a suggestion comes from the provider answer', async () => {
   const restore = stubFetch(200, { choices: [{ message: { content: '42' } }] })
@@ -372,6 +476,30 @@ test('a timeout shows as slow on the status item and is not logged', async () =>
     assert.deepEqual(worker.logs, [])
   } finally {
     globalThis.fetch = real
+  }
+})
+
+test('the next uncached completion uses the newly saved timeout for either provider', async (t) => {
+  let timer: AbortController
+  const deadline = t.mock.method(AbortSignal, 'timeout', () => {
+    timer = new AbortController()
+    return timer.signal
+  })
+  t.mock.method(globalThis, 'fetch', async () => {
+    const error = new DOMException('Timed out', 'TimeoutError')
+    timer.abort(error)
+    throw error
+  })
+  for (const worker of [await mountWorker(), await mountPlanWorker(planChoice)]) {
+    worker.settings.completionTimeoutMs = 60001
+    await worker.fire(asked)
+    assert.deepEqual(deadline.mock.calls.at(-1)?.arguments, [1800])
+
+    worker.settings.completionTimeoutMs = 10000
+    await worker.fire(asked)
+    assert.deepEqual(deadline.mock.calls.at(-1)?.arguments, [10000])
+    assert.equal((await worker.request('status.get') as Json).lastTimeoutMs, 10000)
+    assert.match(String((await worker.lastStatus())?.tooltip), /within 10 s/)
   }
 })
 

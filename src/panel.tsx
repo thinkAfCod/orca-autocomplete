@@ -15,6 +15,7 @@ import {
   Select,
   set,
   settings,
+  shell,
   Skeleton,
   Spinner,
   Stack,
@@ -24,6 +25,8 @@ import {
   Tabs,
   Text,
   type PanelContext,
+  type PlanProfile,
+  type PlanStatus,
   type StatsSnapshot,
   type StatusSnapshot
 } from 'orca'
@@ -43,14 +46,141 @@ import {
   type Speeds
 } from './models.ts'
 import { PRESETS, presetById, presetFor, type PresetId } from './presets.ts'
-import { REQUEST_TIMEOUT_MS, STATE_TONES } from './status.ts'
+import { completionTimeout, DEFAULT_COMPLETION_TIMEOUT_MS, isCompletionTimeout, STATE_TONES } from './status.ts'
 
 const tr = translator(pickLocale(env.locale))
-const SLOW_SECONDS = REQUEST_TIMEOUT_MS / 1000
 // How long "Clear statistics" stays armed after the first press, before it goes back to asking.
 const RESET_CONFIRM_MS = 4000
 
 type Outcome = { ok: boolean; message: string; ms: number | null }
+
+const providerChoice = atom<PresetId | 'chatgpt-plan'>('openai')
+const planStatus = atom<PlanStatus | null>(null)
+const planProfile = atom('')
+const planModel = atom('')
+const planModels = atom<{ id: string; label: string }[]>([])
+const planBusy = atom(false)
+const planMessage = atom('')
+const loginPending = atom(false)
+const loginUrl = atom('')
+const planWelcome = atom(false)
+let planModelRun = 0
+let planModelsProfile = ''
+let planInitialized = false
+
+function planAccounts(profiles: PlanProfile[]): Map<string, PlanProfile[]> {
+  const accounts = new Map<string, PlanProfile[]>()
+  for (const profile of profiles) {
+    const key = profile.accountKey ?? profile.id
+    const saved = accounts.get(key)
+    if (saved) saved.push(profile)
+    else accounts.set(key, [profile])
+  }
+  return accounts
+}
+
+function selectPlanProfile(profileId: string): void {
+  const active = read(planStatus)?.active
+  set(planProfile, profileId)
+  set(planModel, active?.profileId === profileId ? active.model : '')
+  set(outcome, null)
+  void loadPlanModels()
+}
+
+async function loadPlanModels(): Promise<void> {
+  const profileId = read(planProfile)
+  const run = ++planModelRun
+  planModelsProfile = profileId
+  set(planModels, [])
+  if (!profileId) return
+  try {
+    const result = await plugin.request('plan.models', { profileId })
+    if (run !== planModelRun) return
+    set(planModels, result.models)
+    set(planMessage, result.message ?? '')
+  } catch {
+    if (run === planModelRun) set(planMessage, tr('plan.error.request'))
+  }
+}
+
+async function loadPlan(): Promise<void> {
+  const result = await plugin.request('plan.status', {})
+  set(planStatus, result)
+  if (result.paused) set(providerOpen, true)
+  if (!planInitialized) {
+    planInitialized = true
+    if (result.active) {
+      set(providerChoice, 'chatgpt-plan')
+      set(planProfile, result.active.profileId)
+      set(planModel, result.active.model)
+    }
+  }
+  if (!result.profiles.some((p) => p.id === read(planProfile))) {
+    set(planProfile, result.profiles.find((p) => p.ready)?.id ?? result.profiles[0]?.id ?? '')
+    set(planModel, '')
+  }
+  if (read(providerChoice) === 'chatgpt-plan' && planModelsProfile !== read(planProfile) && !result.paused && result.profiles.some((p) => p.id === read(planProfile) && p.ready)) await loadPlanModels()
+}
+
+async function pollPlanLogin(): Promise<void> {
+  const result = await plugin.request('plan.loginStatus', {})
+  const wasPending = read(loginPending)
+  set(loginPending, result.pending)
+  if (result.message) set(planMessage, result.message)
+  if (wasPending && !result.pending) {
+    set(loginUrl, '')
+    await loadPlan()
+    if (result.profileId && !result.message) {
+      const selected = result.profileId === read(planProfile)
+      set(planProfile, result.profileId)
+      if (!selected) set(planModel, '')
+      await loadPlanModels()
+    }
+  }
+}
+
+async function signInPlan(profileId?: string): Promise<void> {
+  set(planBusy, true)
+  set(planMessage, '')
+  try {
+    const result = await plugin.request('plan.login', profileId ? { profileId } : {})
+    set(loginUrl, result.url ?? '')
+    set(loginPending, Boolean(result.url))
+    set(planMessage, result.message ?? tr('plan.openHint'))
+  } catch {
+    set(planMessage, tr('plan.error.request'))
+  } finally {
+    set(planBusy, false)
+  }
+}
+
+async function openPlanUrl(url: string): Promise<void> {
+  try {
+    const result = await shell.openExternal(url)
+    if (!result.opened) set(planMessage, tr('plan.openFailed'))
+  } catch {
+    set(planMessage, tr('plan.error.request'))
+  }
+}
+
+async function activatePlan(): Promise<void> {
+  if (read(testing)) return
+  set(testing, true)
+  set(outcome, null)
+  try {
+    const result = await plugin.request('plan.activate', { profileId: read(planProfile), model: read(planModel).trim() })
+    set(outcome, result)
+    if (result.ok) {
+      await loadPlan()
+      const acknowledged = await storage.get('plan.welcomeAcknowledged')
+      if (!acknowledged) set(planWelcome, true)
+    }
+  } catch {
+    set(outcome, { ok: false, message: tr('plan.error.request'), ms: null })
+  } finally {
+    set(testing, false)
+  }
+}
 
 const status = atom<StatusSnapshot | null>(null)
 const stats = atom<StatsSnapshot | null>(null)
@@ -59,6 +189,10 @@ const presetId = atom<PresetId>('openai')
 const baseUrl = atom('')
 const model = atom('')
 const draftKey = atom('')
+const savedTimeout = atom<number | null>(null)
+const draftTimeout = atom<string | null>(null)
+const savingTimeout = atom(false)
+const timeoutSaveFailed = atom(false)
 const testing = atom(false)
 const outcome = atom<Outcome | null>(null)
 const providerOpen = atom<boolean | null>(null)
@@ -86,12 +220,14 @@ async function loadSettings(): Promise<void> {
   const url = String(saved.baseUrl ?? '')
   const name = String(saved.model ?? '')
   set(enabled, saved.enabled !== false)
+  set(savedTimeout, completionTimeout(saved.completionTimeoutMs))
   // Why only when the provider itself changed: this also runs when any other setting changes (the on/off switch, or
   // the first of the three writes of a save), and what the person has picked and not saved yet must survive that.
   const provider = [format, url, name].join('\n')
   if (provider !== read(savedProvider)) {
     set(savedProvider, provider)
     set(presetId, presetFor(format, url).id)
+    if (read(providerChoice) !== 'chatgpt-plan') set(providerChoice, presetFor(format, url).id)
     set(baseUrl, url)
     set(model, name)
   }
@@ -194,10 +330,14 @@ async function benchModels(ids: string[]): Promise<void> {
 
 /** Runs once before the first render. */
 export function setup(ctx: PanelContext): void {
+  planInitialized = false
+  planModelsProfile = ''
   // Why: the worker has no UI language of its own; it reads this to speak the person's language.
   void storage.set('locale', env.locale).catch(() => undefined)
   void (async () => {
     await loadSettings()
+    await loadPlan().catch(() => set(planMessage, tr('plan.error.request')))
+    await pollPlanLogin().catch(() => set(planMessage, tr('plan.error.request')))
     const snapshot = await plugin.request('status.get', {})
     set(status, snapshot)
     void loadUsage().catch(() => undefined)
@@ -206,7 +346,13 @@ export function setup(ctx: PanelContext): void {
       await loadModels()
     }
   })().catch((error: unknown) => set(loadError, errorMessage(error)))
+  const loginTimer = setInterval(() => {
+    if (read(loginPending)) void pollPlanLogin().catch(() => set(planMessage, tr('plan.error.request')))
+  }, 1500)
+  ctx.signal.addEventListener('abort', () => clearInterval(loginTimer), { once: true })
   ctx.subscriptions.push(
+    { dispose: () => clearInterval(loginTimer) },
+    plugin.on('plan.changed', () => void loadPlan().catch(() => set(planMessage, tr('plan.error.request')))),
     plugin.on('status.changed', (snapshot) => {
       set(status, snapshot)
       // Why: a test that failed is old news once suggestions work; left up, it says "could not connect" over them.
@@ -221,8 +367,16 @@ export function setup(ctx: PanelContext): void {
 }
 
 function choosePreset(id: string): void {
+  set(outcome, null)
+  if (id === 'chatgpt-plan') {
+    set(providerChoice, 'chatgpt-plan')
+    forgetModels()
+    void loadPlan().catch(() => set(planMessage, tr('plan.error.request')))
+    return
+  }
   const preset = presetById(id)
   set(presetId, preset.id)
+  set(providerChoice, preset.id)
   set(outcome, null)
   forgetModels()
   if (preset.baseUrl !== null) {
@@ -252,6 +406,7 @@ async function saveAndTest(): Promise<void> {
   set(outcome, null)
   // Why read first: each write below tells the panel the settings changed, and nothing read after that is sure
   // to still be what the person chose.
+  const hadActivePlan = Boolean(read(planStatus)?.active)
   const chosen = { format: presetById(read(presetId)).format, baseUrl: read(baseUrl).trim(), model: read(model).trim() }
   try {
     await settings.set('format', chosen.format)
@@ -262,7 +417,10 @@ async function saveAndTest(): Promise<void> {
       await plugin.request('key.set', { key })
       set(draftKey, '')
     }
-    const result = await plugin.request('provider.test', {})
+    const result = hadActivePlan
+      ? await plugin.request('plan.activateApi', {})
+      : await plugin.request('provider.test', {})
+    await loadPlan().catch(() => set(planMessage, tr('plan.error.request')))
     set(outcome, result)
     if (result.ok) {
       set(providerOpen, false)
@@ -302,7 +460,7 @@ function Notice() {
       </Callout>
     )
   }
-  if (current?.state === 'setup') {
+  if (current?.state === 'setup' && read(providerChoice) !== 'chatgpt-plan') {
     const needsKey = presetById(read(presetId)).keyKind === 'required'
     return (
       <Callout tone="warning" icon="info" title={tr('setup.title')}>
@@ -313,7 +471,7 @@ function Notice() {
   if (current?.state === 'slow') {
     return (
       <Callout tone="warning" icon="warning" title={tr('slow.title')}>
-        {tr('slow.body', { seconds: SLOW_SECONDS })}
+        {tr('slow.body', { seconds: (current.lastTimeoutMs ?? read(savedTimeout) ?? DEFAULT_COMPLETION_TIMEOUT_MS) / 1000 })}
       </Callout>
     )
   }
@@ -422,7 +580,7 @@ function ModelList(props: { hasKey: boolean; compact: boolean }) {
   const timings: Speeds = { ...read(speeds), ...read(usage) }
   const running = read(bench)
   const policy = presetById(read(presetId)).bench
-  const limitMs = SLOW_SECONDS * 1000
+  const limitMs = DEFAULT_COMPLETION_TIMEOUT_MS
   const matched = filterModels(all, read(modelSearch))
   const ranked = rankModels(matched, timings, limitMs)
   const best = recommendedModels(ranked, timings, limitMs)
@@ -477,7 +635,7 @@ function ModelList(props: { hasKey: boolean; compact: boolean }) {
         </Button>
       ) : null}
       {!running && policy !== 'off' && tested && best.length === 0 ? (
-        <Text tone="warning" size="sm">{tr('models.noneFast', { seconds: SLOW_SECONDS })}</Text>
+        <Text tone="warning" size="sm">{tr('models.noneFast', { seconds: limitMs / 1000 })}</Text>
       ) : null}
       {matched.length > shown.length ? (
         <Text muted size="sm">{tr('models.count', { shown: shown.length, total: matched.length })}</Text>
@@ -524,12 +682,13 @@ function ModelField(props: { hasKey: boolean }) {
   const phase = read(modelsPhase)
   const all = read(models)
   const typed = read(model).trim()
+  const timeoutSeconds = (read(savedTimeout) ?? DEFAULT_COMPLETION_TIMEOUT_MS) / 1000
   if (all.length === 0 || (phase !== 'done' && phase !== 'loading')) {
     return (
       <Stack gap="xs">
         <ModelInput />
         <ModelStatus hasKey={props.hasKey} />
-        <Text muted size="sm">{tr('model.hint', { seconds: SLOW_SECONDS })}</Text>
+        <Text muted size="sm">{tr('model.hint', { seconds: timeoutSeconds })}</Text>
       </Stack>
     )
   }
@@ -548,7 +707,7 @@ function ModelField(props: { hasKey: boolean }) {
             </Button>
           </Row>
         )}
-        <Text muted size="sm">{tr('model.hint', { seconds: SLOW_SECONDS })}</Text>
+        <Text muted size="sm">{tr('model.hint', { seconds: timeoutSeconds })}</Text>
       </Stack>
     )
   }
@@ -566,28 +725,141 @@ function ModelField(props: { hasKey: boolean }) {
           <ModelInput />
         </Tab>
       </Tabs>
-      <Text muted size="sm">{tr('model.hint', { seconds: SLOW_SECONDS })}</Text>
+      <Text muted size="sm">{tr('model.hint', { seconds: timeoutSeconds })}</Text>
+    </Stack>
+  )
+}
+
+function PlanForm() {
+  const state = read(planStatus)
+  const profile = state?.profiles.find((p) => p.id === read(planProfile))
+  const accounts = planAccounts(state?.profiles ?? [])
+  const accountKey = profile?.accountKey ?? profile?.id ?? ''
+  const authorizations = accounts.get(accountKey) ?? []
+  const pending = read(loginPending)
+  const busy = read(testing) || read(planBusy)
+  const activeChoice = state?.active?.profileId === read(planProfile) && state.active.model === read(planModel)
+  return (
+    <Stack gap="sm">
+      <Text size="sm">{tr('plan.description')}</Text>
+      {read(planWelcome) ? (
+        <Callout tone="success" title={tr('plan.welcome')}>
+          <Stack gap="sm">
+            <Text size="sm">{tr('plan.welcomeBody')}</Text>
+            <Button onPress={() => { set(planWelcome, false); void storage.set('plan.welcomeAcknowledged', true) }}>{tr('plan.gotIt')}</Button>
+          </Stack>
+        </Callout>
+      ) : null}
+      {state?.paused ? <Callout tone="warning" title={tr('plan.limit')}>{tr('plan.limitBody')}</Callout> : null}
+      <Button variant={state?.paused ? 'solid' : 'ghost'} onPress={() => void openPlanUrl('https://chatgpt.com/settings/usage')}>{tr('plan.manage')}</Button>
+      <Button disabled={!state || busy || pending} onPress={() => void signInPlan(profile?.id)}>{tr('plan.signIn')}</Button>
+      {accounts.size > 0 ? (
+        <Button variant="ghost" disabled={busy || pending} onPress={() => void signInPlan()}>{tr('plan.addAccount')}</Button>
+      ) : null}
+      {read(loginUrl) ? <Button onPress={() => void openPlanUrl(read(loginUrl))}>{tr('plan.open')}</Button> : null}
+      {pending ? <Stack gap="xs">
+        <Spinner label={tr('plan.waiting')} />
+        <Button variant="ghost" onPress={() => void plugin.request('plan.cancelLogin', {}).then(() => { set(loginPending, false); set(loginUrl, '') }).catch(() => set(planMessage, tr('plan.error.request')))}>{tr('plan.cancel')}</Button>
+      </Stack> : null}
+      {read(planMessage) ? <Text size="sm">{read(planMessage)}</Text> : null}
+      {state && state.profiles.length > 0 ? <Stack gap="sm">
+        <Select label={tr('plan.account')} disabled={busy || pending} value={accountKey}
+          options={Array.from(accounts, ([value, saved]) => ({
+            value,
+            label: saved.length > 1 ? saved[0].label.replace(/ · [a-f0-9]{8}$/i, '') : saved[0].label
+          }))}
+          onChange={(value) => {
+            const saved = accounts.get(value)
+            const selected = saved?.find((p) => p.id === state.active?.profileId) ?? saved?.find((p) => p.ready) ?? saved?.[0]
+            if (selected) selectPlanProfile(selected.id)
+          }} />
+        {authorizations.length > 1 ? (
+          <Select label={tr('plan.authorization')} disabled={busy || pending} value={read(planProfile)}
+            options={authorizations.map((p) => ({ value: p.id, label: p.label }))} onChange={selectPlanProfile} />
+        ) : null}
+        {!profile?.ready ? <Text tone="warning" size="sm">{tr('plan.reconnect')}</Text> : null}
+        <Select label={tr('model')} disabled={busy} value={read(planModel)} placeholder={tr('models.placeholder')} options={read(planModels).map((m) => ({ value: m.id, label: m.label }))} onChange={(value) => { set(planModel, value); set(outcome, null) }} />
+        <Button variant="ghost" disabled={busy} onPress={() => void loadPlanModels()}>{tr('models.load')}</Button>
+        <Text muted size="sm">{tr('plan.testHint')}</Text>
+        <Button disabled={busy || !profile?.ready || (!activeChoice && !read(planModels).some((m) => m.id === read(planModel)))} onPress={() => void activatePlan()}>{read(testing) ? tr('testing') : state.paused && state.active?.profileId === read(planProfile) ? tr('plan.retry') : tr('saveTest')}</Button>
+        <Button variant="ghost" disabled={busy || pending} onPress={() => {
+          void plugin.request('plan.disconnect', { profileId: read(planProfile) }).then(async ({ message }) => {
+            await loadPlan()
+            if (message) set(planMessage, message)
+          }).catch(() => set(planMessage, tr('plan.error.request')))
+        }}>{tr('plan.disconnect')}</Button>
+      </Stack> : null}
+    </Stack>
+  )
+}
+
+function CompletionTimeoutField() {
+  const saved = read(savedTimeout)
+  const draft = read(draftTimeout)
+  const value = draft ?? String(saved ?? DEFAULT_COMPLETION_TIMEOUT_MS)
+  const timeout = /^[0-9]+$/.test(value) ? Number(value) : NaN
+  const valid = isCompletionTimeout(timeout)
+  const disabled = read(savingTimeout) || saved === null
+
+  async function save(): Promise<void> {
+    if (disabled || !valid || timeout === saved) return
+    set(savingTimeout, true)
+    set(timeoutSaveFailed, false)
+    try {
+      await settings.set('completionTimeoutMs', timeout)
+      set(savedTimeout, timeout)
+      set(draftTimeout, null)
+    } catch {
+      set(timeoutSaveFailed, true)
+    } finally {
+      set(savingTimeout, false)
+    }
+  }
+
+  return (
+    <Stack gap="xs">
+      <Input
+        label={tr('timeout.label')}
+        value={value}
+        disabled={disabled}
+        invalid={!valid}
+        onChange={(text) => {
+          set(draftTimeout, text)
+          set(timeoutSaveFailed, false)
+        }}
+        onSubmit={() => void save()}
+      />
+      <Text muted={valid} tone={valid ? undefined : 'warning'} size="sm">{tr('timeout.hint')}</Text>
+      <Row>
+        <Button variant="ghost" size="sm" disabled={disabled || !valid || timeout === saved} onPress={() => void save()}>
+          {tr('timeout.save')}
+        </Button>
+      </Row>
+      {read(timeoutSaveFailed) ? <Text tone="danger" size="sm">{tr('timeout.failed')}</Text> : null}
     </Stack>
   )
 }
 
 function ProviderForm(props: { hasKey: boolean }) {
-  const preset = presetById(read(presetId))
   const busy = read(testing)
   return (
     <Stack gap="md">
       <Select
         label={tr('provider')}
-        value={preset.id}
-        options={PRESETS.map((p) => ({ value: p.id, label: tr(`preset.${p.id}`) }))}
+        disabled={busy}
+        value={read(providerChoice)}
+        options={[{ value: 'chatgpt-plan', label: tr('plan.provider') }, ...PRESETS.map((p) => ({ value: p.id, label: tr(`preset.${p.id}`) }))]}
         onChange={choosePreset}
       />
+      {read(providerChoice) === 'chatgpt-plan' ? <PlanForm /> : <Stack gap="md">
       <BaseUrlField />
       <KeyField hasKey={props.hasKey} />
       <ModelField hasKey={props.hasKey} />
       <Button icon="check" disabled={busy} onPress={() => void saveAndTest()}>
         {busy ? tr('testing') : tr('saveTest')}
       </Button>
+      </Stack>}
+      <CompletionTimeoutField />
     </Stack>
   )
 }
@@ -666,6 +938,7 @@ function summary(where: string, modelName: string): string {
 }
 
 export default function Panel() {
+  const plan = read(planStatus)
   const current = read(status)
   const state = current?.state
   const needsAttention = state === 'setup' || state === 'slow' || state === 'error'
@@ -687,6 +960,10 @@ export default function Panel() {
         onChange={(checked) => void settings.set('enabled', checked)}
       />
       <Notice />
+      {plan?.active ? <Stack gap="xs">
+        <Text muted size="sm">{tr('plan.using', { model: summary(plan.profiles.find((p) => p.id === plan.active?.profileId)?.label ?? '', plan.active.model) })}</Text>
+        {read(providerChoice) !== 'chatgpt-plan' ? <Button variant={plan.paused ? 'solid' : 'ghost'} onPress={() => void openPlanUrl('https://chatgpt.com/settings/usage')}>{tr('plan.manage')}</Button> : null}
+      </Stack> : null}
       {state === 'on' && current ? (
         <Stack gap="xs">
           <Text muted size="sm">{tr('ready.body')}</Text>
@@ -699,7 +976,7 @@ export default function Panel() {
       ) : null}
       <Collapsible
         title={tr('provider.title')}
-        description={summary(
+        description={read(providerChoice) === 'chatgpt-plan' ? summary(tr('plan.provider'), read(planModel)) : summary(
           preset.baseUrl === null ? hostOf(read(baseUrl)) : tr(`preset.${preset.id}`),
           read(model)
         )}

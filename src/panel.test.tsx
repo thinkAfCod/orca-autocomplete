@@ -23,6 +23,8 @@ const statistics = {
   summary: { shown: 120, accepted: 31, partial: 9, kept: 24, undone: 7, stale: 12, p50: 480, p95: 1210, samples: 50 }
 }
 const requests = {
+  'plan.status': { profiles: [], active: null, paused: false },
+  'plan.loginStatus': { pending: false },
   'status.get': status,
   'models.list': { ok: true, message: '', models: ['gpt-4o', 'gpt-4o-mini'] },
   'models.usage': { usage: {} },
@@ -32,6 +34,23 @@ const requests = {
 
 const requested = (host: ReturnType<typeof mockHost>, name: string): number =>
   host.callsOf('plugin.request').filter((call) => (call as { name: string }).name === name).length
+
+test('Provider settings saves a numeric timeout independently of the selected provider', async () => {
+  const host = mockHost({ settings, requests })
+  const drawn = await mount(panel, { host, locale: 'en-US' })
+  await drawn.toggle({ type: 'Collapsible', label: 'Provider settings' })
+  const input = { type: 'Input', label: 'Inline completion timeout (ms)' }
+  assert.equal(drawn.valueOf(input), '1800')
+  await drawn.type(input, '10000 ms', { replace: true, submit: true })
+  assert.equal(host.data().settings.completionTimeoutMs, undefined)
+  await drawn.type(input, '10000', { replace: true })
+  await drawn.press({ type: 'Button', text: 'Save timeout' })
+  assert.equal(host.data().settings.completionTimeoutMs, 10000)
+  await drawn.select({ type: 'Select', label: 'Provider' }, 'chatgpt-plan')
+  assert.equal(drawn.valueOf(input), '10000')
+  assert.equal(requested(host, 'provider.test'), 0)
+  await drawn.unmount()
+})
 
 test('the statistics read as labelled numbers, with the share of what was shown and accepted', async () => {
   const drawn = await mount(panel, { host: mockHost({ settings, requests }), locale: 'en-US' })
@@ -111,5 +130,93 @@ test('a failed test stops being said once suggestions work', async () => {
   assert.ok(drawn.find({ type: 'Callout', text: /Rate limit reached/ }), 'still said while it is still failing')
   await drawn.post('status.changed', status)
   assert.equal(drawn.find({ type: 'Callout', text: /Rate limit reached/ }), null)
+  await drawn.unmount()
+})
+
+
+test('ChatGPT stays a separate account and model form and failure keeps legacy settings', async () => {
+  const host = mockHost({ settings, requests: {
+    ...requests,
+    'plan.status': { profiles: [{ id: 'account-1', label: 'Personal', ready: true }], active: null, paused: false },
+    'plan.models': { models: [{ id: 'gpt-test', label: 'Test model' }] },
+    'plan.activate': { ok: false, message: 'Account unavailable', ms: null }
+  } })
+  const drawn = await mount(panel, { host, locale: 'en-US' })
+  await drawn.toggle({ type: 'Collapsible', label: 'Provider settings' })
+  await drawn.select({ type: 'Select', label: 'Provider' }, 'chatgpt-plan')
+  assert.equal(drawn.find({ type: 'Input', label: 'API key' }), null)
+  assert.equal(drawn.find({ type: 'Input', label: 'Base URL' }), null)
+  assert.ok(drawn.find({ type: 'Button', text: 'Continue with ChatGPT' }))
+  await drawn.select({ type: 'Select', label: 'Model' }, 'gpt-test')
+  await drawn.press({ type: 'Button', text: 'Save and test' })
+  assert.equal(requested(host, 'plan.activate'), 1)
+  assert.equal(requested(host, 'provider.test'), 0)
+  assert.deepEqual(host.data().settings, settings)
+  assert.ok(drawn.find({ type: 'Callout', text: /Account unavailable/ }))
+  await drawn.unmount()
+})
+
+test('a paused ChatGPT account exposes usage management and explicit retry', async () => {
+  const host = mockHost({ settings, requests: {
+    ...requests,
+    'plan.status': { profiles: [{ id: 'account-1', label: 'Personal', ready: true }], active: { profileId: 'account-1', model: 'gpt-test' }, paused: true },
+    'plan.models': { models: [{ id: 'gpt-test', label: 'Test model' }] },
+    'plan.activate': { ok: false, message: 'Limit still reached', ms: null }
+  } })
+  const drawn = await mount(panel, { host, locale: 'en-US' })
+  assert.ok(drawn.find({ type: 'Callout', text: /paused for this account/ }))
+  assert.ok(drawn.find({ type: 'Button', text: 'Manage usage' }))
+  assert.equal(requested(host, 'plan.activate'), 0)
+  await drawn.press({ type: 'Button', text: 'Retry and test' })
+  assert.equal(requested(host, 'plan.activate'), 1)
+  await drawn.unmount()
+})
+
+test('saved authorizations share one account entry and Continue reconnects the selected authorization', async () => {
+  const profileId = 'personal-grant'
+  const anotherGrant = 'work-grant'
+  const logins: unknown[] = []
+  const host = mockHost({ settings, requests: {
+    ...requests,
+    'plan.status': {
+      profiles: [
+        { id: profileId, label: 'Example · personal', accountKey: 'same-user', ready: true },
+        { id: anotherGrant, label: 'Example · work', accountKey: 'same-user', ready: true }
+      ],
+      active: { profileId: anotherGrant, model: 'gpt-test' },
+      paused: false
+    },
+    'plan.models': { models: [{ id: 'gpt-test', label: 'Test model' }] },
+    'plan.login': (input: unknown) => {
+      logins.push(input)
+      return { message: 'Test login response' }
+    }
+  } })
+  const drawn = await mount(panel, { host, locale: 'en-US' })
+  await drawn.toggle({ type: 'Collapsible', label: 'Provider settings' })
+  const account = drawn.find({ type: 'Select', label: 'ChatGPT account' })
+  assert.equal((account?.props.options as unknown[])?.length, 1)
+  assert.equal(drawn.valueOf({ type: 'Select', label: 'Saved authorization' }), anotherGrant)
+  await drawn.press({ type: 'Button', text: 'Continue with ChatGPT' })
+  await drawn.press({ type: 'Button', text: 'Add account or workspace' })
+  assert.deepEqual(logins, [{ profileId: anotherGrant }, {}])
+  await drawn.unmount()
+})
+
+test('switching from a ChatGPT account tests the API before clearing the active plan', async () => {
+  const host = mockHost({ settings, requests: {
+    ...requests,
+    'plan.status': { profiles: [{ id: 'account-1', label: 'Personal', ready: true }], active: { profileId: 'account-1', model: 'gpt-test' }, paused: false },
+    'plan.models': { models: [{ id: 'gpt-test', label: 'Test model' }] },
+    'plan.activateApi': { ok: false, message: 'API unavailable; ChatGPT remains active', ms: null }
+  } })
+  const drawn = await mount(panel, { host, locale: 'en-US' })
+  await drawn.toggle({ type: 'Collapsible', label: 'Provider settings' })
+  await drawn.select({ type: 'Select', label: 'Provider' }, 'openai')
+  await drawn.press({ type: 'Button', text: 'Save and test' })
+  assert.equal(requested(host, 'plan.activateApi'), 1)
+  assert.equal(requested(host, 'plan.deactivate'), 0)
+  assert.equal(requested(host, 'provider.test'), 0)
+  assert.ok(drawn.find({ type: 'Callout', text: /ChatGPT remains active/ }))
   await drawn.unmount()
 })
