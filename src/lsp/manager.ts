@@ -5,6 +5,8 @@ import { pathToFileURL } from 'node:url'
 import { RpcConnection } from './jsonrpc.ts'
 import { lspLanguageId, pickServer, type ServerSpec } from './servers.ts'
 import { locateFile } from './locate.ts'
+import { nearbyType, signatureAt, type Cursor } from './workspace-signature.ts'
+import { aborted } from 'node:util'
 import { sameUri } from './uri.ts'
 
 export type LspStatus =
@@ -75,7 +77,7 @@ function launchDefault(spec: ServerSpec, executable: string, cwd: string): Child
 
 class Server {
   readonly rpc: RpcConnection
-  readonly openDocuments = new Map<string, number>()
+  readonly openDocuments = new Map<string, Attached>()
   capabilities: Record<string, unknown> = {}
   idleSince: number | null = null
   private readonly child: ChildProcessWithoutNullStreams
@@ -142,7 +144,7 @@ class Server {
   }
 }
 
-type Attached = { docId: string; uri: string; language: string; serverKey: string; version: number }
+type Attached = { modelVersion?: number; exactRoot?: string; sessionId?: string; docId: string; uri: string; language: string; serverKey: string; version: number }
 
 export class LspManager {
   private readonly servers = new Map<string, Server>()
@@ -155,7 +157,7 @@ export class LspManager {
     this.options = options
   }
 
-  async attach(input: { docId: string; language: string; extensions: string[]; content: string }): Promise<LspStatus> {
+  async attach(input: { docId: string; language: string; extensions: string[]; content: string; modelVersion?: number }, sessionId?: string): Promise<LspStatus> {
     const found = (this.options.find ?? pickServer)(input.language)
     if (!found) {
       return { state: 'none' }
@@ -170,9 +172,9 @@ export class LspManager {
       return { state: 'error', message: server.error }
     }
     const uri = pathToFileURL(located.path).href
-    const attached: Attached = { docId: input.docId, uri, language: input.language, serverKey: key, version: 1 }
+    const attached: Attached = { docId: input.docId, sessionId, modelVersion: input.modelVersion, exactRoot: located.approximate ? undefined : located.root, uri, language: input.language, serverKey: key, version: 1 }
     this.documents.set(input.docId, attached)
-    server.openDocuments.set(uri, 1)
+    server.openDocuments.set(uri, attached)
     server.idleSince = null
     server.rpc.notify('textDocument/didOpen', {
       textDocument: { uri, languageId: lspLanguageId(input.language, located.path), version: 1, text: input.content }
@@ -181,14 +183,15 @@ export class LspManager {
   }
 
   /** Full-text sync: simple and correct for every server; incremental sync is an optimisation for later. */
-  sync(docId: string, text: string): void {
+  sync(docId: string, text: string, modelVersion?: number): void {
     const doc = this.documents.get(docId)
     const server = doc && this.servers.get(doc.serverKey)
     if (!doc || !server?.alive) {
       return
     }
     doc.version += 1
-    server.openDocuments.set(doc.uri, doc.version)
+    doc.modelVersion = modelVersion
+    server.openDocuments.set(doc.uri, doc)
     server.rpc.notify('textDocument/didChange', {
       textDocument: { uri: doc.uri, version: doc.version },
       contentChanges: [{ text }]
@@ -213,6 +216,26 @@ export class LspManager {
     // Why the worker fills this in: the editor never learns the file's path or URI.
     const withDocument = method.startsWith('textDocument/') ? { ...params, textDocument: { uri: doc.uri } } : params
     return server.rpc.request(method, withDocument)
+  }
+
+  async workspaceSignature(sessionId: string, prefix: string, cursor: Cursor, modelVersion: number | undefined, deadline: AbortSignal): Promise<string | undefined> {
+    const documents = [...this.documents.values()].filter((entry) => entry.sessionId === sessionId)
+    if (documents.length !== 1) return
+    const [doc] = documents
+    const server = doc && this.servers.get(doc.serverKey)
+    if (!doc.exactRoot || modelVersion === undefined || doc.modelVersion !== modelVersion || !server?.alive ||
+        server.openDocuments.get(doc.uri) !== doc || !server.capabilities.definitionProvider) return
+    const ref = nearbyType(prefix, cursor)
+    if (!ref) return
+    const signal = AbortSignal.any([deadline, AbortSignal.timeout(120)])
+    try {
+      const result = await server.rpc.request('textDocument/definition', { textDocument: { uri: doc.uri }, position: ref.position }, signal)
+      if (signal.aborted || server.openDocuments.get(doc.uri) !== doc || doc.modelVersion !== modelVersion) return
+      return await Promise.race([signatureAt(doc.exactRoot, doc.uri, result, ref.name), aborted(signal, doc).then(() => undefined)])
+    } catch {
+      // Unavailable definitions and files leave the same-file context usable.
+      return
+    }
   }
 
   detach(docId: string): void {

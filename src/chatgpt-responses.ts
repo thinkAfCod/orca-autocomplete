@@ -101,7 +101,7 @@ export async function listPlanModels(token: string, signal: AbortSignal, fetchIm
       ? [{ id: model.slug, label: model.display_name }] : []
   })
 }
-export async function respondWithPlan(token: string, model: string, system: string, user: string, signal: AbortSignal, fetchImpl = fetch): Promise<string> {
+export async function respondWithPlan(token: string, model: string, system: string, user: string, signal: AbortSignal, fetchImpl = fetch, onFirstText?: () => void): Promise<string> {
   const response = await request('responses', token, signal, fetchImpl, {
     model, instructions: system, input: [{ role: 'user', content: user }], store: false, stream: true
   })
@@ -129,6 +129,7 @@ export async function respondWithPlan(token: string, model: string, system: stri
       if (event.type === 'response.incomplete') throw fail('response_incomplete')
       if (event.type === 'response.output_text.delta') {
         if (typeof event.delta !== 'string') throw fail('invalid_output_delta')
+        if (!output && event.delta) onFirstText?.()
         output += event.delta
         if (output.length > LIMIT) throw fail('response_too_large')
       }

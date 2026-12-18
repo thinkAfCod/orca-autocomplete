@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { bump, emptyStats, isStats, percentile, summarize, withLatency } from './metrics.ts'
+import { bump, emptyStats, isStats, percentile, summarize, withTime } from './metrics.ts'
 
 test('bump counts one event for one model and leaves the others alone', () => {
   let stats = emptyStats(1)
@@ -24,11 +24,11 @@ test('updates return a new object and never change the one they were given', () 
 test('latency keeps the newest 50 samples', () => {
   let stats = emptyStats(1)
   for (let ms = 1; ms <= 60; ms += 1) {
-    stats = withLatency(stats, 'a|m', ms)
+    stats = withTime(stats, 'a|m', 'completeMs', ms)
   }
   const summary = summarize(stats, 'a|m')
   assert.equal(summary.samples, 50)
-  assert.equal(stats.models['a|m'].latency[0], 11)
+  assert.equal(stats.models['a|m'].completeMs![0], 11)
 })
 
 test('percentile uses the nearest rank and says null without samples', () => {
@@ -66,6 +66,14 @@ test('isStats accepts what the worker stores and rejects anything else', () => {
 
 test('a model nobody used summarizes to zeros and no latency', () => {
   assert.deepEqual(summarize(emptyStats(1), 'a|m'), {
-    shown: 0, accepted: 0, partial: 0, kept: 0, undone: 0, stale: 0, p50: null, p95: null, samples: 0
+    shown: 0, accepted: 0, partial: 0, kept: 0, undone: 0, stale: 0, timeout: 0, cancelled: 0, empty: 0, p50: null, p95: null, samples: 0, display: { p50: null, p95: null, samples: 0 }, firstText: null
   })
+})
+
+test('old mixed latency samples are readable and kept apart from completed responses', () => {
+  const stats = bump(emptyStats(1), 'a|m', 'shown')
+  stats.models['a|m'].latency = [1800]
+  assert.ok(isStats(stats))
+  const summary = summarize(withTime(stats, 'a|m', 'completeMs', 25), 'a|m')
+  assert.deepEqual([summary.shown, summary.p95, summary.samples], [1, 25, 1])
 })

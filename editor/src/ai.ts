@@ -2,9 +2,10 @@
 // It also tells the worker what became of each suggestion (shown, accepted, kept ...) for the
 // statistics in the panel; that stays on this computer.
 import type * as Monaco from 'monaco-editor/esm/vs/editor/edcore.main'
-import { MAX_COMPLETION_TIMEOUT_MS } from '../../src/status.ts'
+import { type CompletionMode, MAX_COMPLETION_TIMEOUT_MS } from '../../src/status.ts'
 import { trackAcceptance, type TrackedModel } from './acceptance.ts'
 import { contextAround } from './edits.ts'
+import { localDeclarations } from './local-context.ts'
 import { Pacer } from './pacing.ts'
 import { remainder, type Offered } from './reuse.ts'
 import { say } from './strings.ts'
@@ -30,9 +31,9 @@ function pause(ms: number, token: Monaco.CancellationToken): Promise<boolean> {
 }
 
 /** What happened to a suggestion; a failure to say so must never disturb typing. */
-function report(id: number, kind: Kind): void {
+function report(id: number, kind: Kind, displayMs?: number): void {
   if (id > 0) {
-    void orca.plugin.request('metrics.event', { id, kind }).catch(() => undefined)
+    void orca.plugin.request('metrics.event', { id, kind, displayMs }).catch(() => undefined)
   }
 }
 
@@ -54,17 +55,27 @@ function trackedModel(monaco: typeof Monaco, model: Monaco.editor.ITextModel): T
 export function registerInlineAi(
   monaco: typeof Monaco,
   editor: Monaco.editor.IStandaloneCodeEditor,
-  filePath: () => string
+  filePath: () => string,
+  mode: () => CompletionMode
 ): Monaco.IDisposable {
   const shown = new Set<number>()
   const pacer = new Pacer()
   // The suggestion on offer, so typing along it or accepting a word of it does not ask the provider again.
-  let offered: (Offered & { id: number }) | null = null
+  let offered: (Offered & { id: number; started: number }) | null = null
   const idOf = (item: Monaco.languages.InlineCompletion): number => Number(item.command?.arguments?.[0]) || 0
 
-  const changes = editor.onDidChangeModelContent((event) =>
+  let pending: AbortController | undefined
+  const cancel = () => pending?.abort()
+  const cursorChange = editor.onDidChangeCursorPosition(cancel)
+  const invalidation = orca.plugin.on('completion.invalidated', () => {
+    cancel()
+    offered = null
+    editor.trigger('orcaAutocomplete', 'editor.action.inlineSuggest.hide', {})
+  })
+  const changes = editor.onDidChangeModelContent((event) => {
+    cancel()
     pacer.noteChange(event.changes.length > 0 && event.changes.every((change) => change.text === ''), Date.now())
-  )
+  })
 
   const itemFor = (id: number, text: string, position: Monaco.Position): Monaco.languages.InlineCompletion => ({
     insertText: text,
@@ -83,18 +94,22 @@ export function registerInlineAi(
   })
 
   // Why '*': the language of the one open file can change (the generic editor detects it).
-  const provider = monaco.languages.registerInlineCompletionsProvider('*', {
-    async provideInlineCompletions(model, position, _context, token) {
+  const provider: Monaco.languages.InlineCompletionsProvider<Monaco.languages.InlineCompletions & { started?: number }> = {
+    async provideInlineCompletions(model, position, context, token) {
+      if (mode() === 'off') return { items: [] }
+      const started = performance.now()
       const cursor = model.getOffsetAt(position)
       if (offered) {
         const typed = model.getValueInRange(monaco.Range.fromPositions(model.getPositionAt(offered.offset), position))
         const rest = remainder(offered, cursor, typed)
         if (rest) {
-          return { items: [itemFor(offered.id, rest, position)] }
+          return { started: offered.started, items: [itemFor(offered.id, rest, position)] }
         }
         offered = null
       }
-      if (!(await pause(pacer.pause(Date.now()), token))) {
+      const manual = context.triggerKind === monaco.languages.InlineCompletionTriggerKind.Explicit
+      if (!manual && mode() === 'manual') return { items: [] }
+      if (token.isCancellationRequested || (!manual && !(await pause(pacer.pause(Date.now()), token)))) {
         return { items: [] }
       }
       const version = model.getVersionId()
@@ -102,35 +117,45 @@ export function registerInlineAi(
       const windowStart = Math.max(0, cursor - PREFIX_MAX_CHARS)
       const around = model.getValueInRange(monaco.Range.fromPositions(model.getPositionAt(windowStart), model.getPositionAt(cursor + SUFFIX_MAX_CHARS)))
       const { prefix, suffix } = contextAround(around, cursor - windowStart, PREFIX_MAX_CHARS, SUFFIX_MAX_CHARS)
+      const controller = new AbortController()
+      cancel()
+      pending = controller
+      const cancellation = token.onCancellationRequested(() => controller.abort())
       let answer
       try {
-        answer = await orca.plugin.request('completion.ask', { path: filePath(), languageId: model.getLanguageId(), prefix, suffix }, {
+        const languageId = model.getLanguageId()
+        const related = localDeclarations(model, position.lineNumber, languageId)
+        answer = await orca.plugin.request('completion.ask', { path: filePath(), languageId, prefix, suffix, related, modelVersion: version, cursor: { line: position.lineNumber - 1, character: position.column - 1 }, manual }, {
           // Give the worker time to read settings and return after its own deadline.
+          signal: controller.signal,
           timeoutMs: MAX_COMPLETION_TIMEOUT_MS + 5000
         })
       } catch {
         // Why: the status item already says what is wrong; a failed request just offers nothing.
         return { items: [] }
+      } finally {
+        cancellation.dispose()
+        if (pending === controller) pending = undefined
       }
       const { suggestion, id } = answer
       // Why: an answer for text or a cursor that already moved would flash stale ghost text.
-      if (!suggestion || token.isCancellationRequested || model.getVersionId() !== version) {
+      if (!suggestion || controller.signal.aborted || editor.getModel() !== model || model.getVersionId() !== version || !editor.getPosition()?.equals(position)) {
         if (suggestion) {
           report(id, 'stale')
         }
         return { items: [] }
       }
-      offered = { offset: cursor, text: suggestion, id }
-      return { items: [itemFor(id, suggestion, position)] }
+      offered = { offset: cursor, text: suggestion, id, started }
+      return { started, items: [itemFor(id, suggestion, position)] }
     },
-    handleItemDidShow(_completions, item) {
+    handleItemDidShow({ started }, item) {
       const id = idOf(item)
       if (id > 0 && !shown.has(id)) {
         shown.add(id)
         if (shown.size > SHOWN_IDS_KEPT) {
           shown.delete(shown.values().next().value as number)
         }
-        report(id, 'shown')
+        report(id, 'shown', started === undefined ? undefined : performance.now() - started)
       }
     },
     // Taking a word or a line of it: counted, but not judged for how long it lasts (only a whole acceptance is).
@@ -139,6 +164,24 @@ export function registerInlineAi(
     },
     // Monaco calls this when a suggestion list is done; there is nothing to release.
     freeInlineCompletions() {}
+  }
+  const registration = monaco.languages.registerInlineCompletionsProvider('*', provider)
+
+  const trigger = editor.addAction({
+    id: 'orcaAutocomplete.trigger',
+    label: say('ghost.trigger'),
+    keybindings: [monaco.KeyMod.Alt | monaco.KeyCode.Backslash],
+    run: () => {
+      if (mode() === 'off') {
+        const position = editor.getPosition()
+        const messages = editor.getContribution<Monaco.editor.IEditorContribution & {
+          showMessage(message: string, position: Monaco.Position): void
+        }>('editor.contrib.messageController')
+        if (position) messages?.showMessage(say('ghost.enable'), position)
+        return
+      }
+      editor.trigger('orcaAutocomplete', 'editor.action.inlineSuggest.trigger', {})
+    }
   })
 
   // Monaco takes a suggestion a word at a time with Ctrl+Right and has a command for a line, but no key for it.
@@ -154,9 +197,13 @@ export function registerInlineAi(
 
   return {
     dispose() {
-      provider.dispose()
+      registration.dispose()
       accepted.dispose()
+      cancel()
+      invalidation.dispose()
+      cursorChange.dispose()
       changes.dispose()
+      trigger.dispose()
       acceptLine.dispose()
     }
   }

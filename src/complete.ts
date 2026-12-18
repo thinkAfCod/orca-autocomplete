@@ -31,12 +31,12 @@ export type CompletionContext = {
   languageId?: string
   prefix: string
   suffix: string
-  /** Declarations from other files the code near the cursor uses, one per line, to help the model write calls that fit. */
+  /** Related declarations the code near the cursor uses, one per line, to help the model write calls that fit. */
   related?: string
 }
 
 // Why a cap: this is a hint, and every character of it is sent to the provider and waited for.
-const RELATED_MAX_CHARS = 2500
+export const RELATED_MAX_CHARS = 2500
 
 const CURSOR = '<CURSOR>'
 const PREFIX_CHARS = 6000
@@ -55,7 +55,7 @@ const SYSTEM_PROMPT =
 const SECRET_MARGIN_CHARS = 2000
 
 /** The part of the file that is sent: the text just before the cursor and just after it, capped. */
-function windowOf(ctx: CompletionContext): { prefix: string; suffix: string } {
+export function windowOf(ctx: CompletionContext): { prefix: string; suffix: string } {
   return { prefix: ctx.prefix.slice(-PREFIX_CHARS), suffix: ctx.suffix.slice(0, SUFFIX_CHARS) }
 }
 
@@ -77,7 +77,7 @@ export function buildUserPrompt(ctx: CompletionContext): string {
   const language = ctx.languageId ? ` (${ctx.languageId})` : ''
   const { prefix, suffix } = windowOf(ctx)
   const related = ctx.related
-    ? `Declarations from other files the code below uses, for reference only (never repeat them):\n${ctx.related.slice(0, RELATED_MAX_CHARS)}\n\n`
+    ? `Related declarations the code below uses, for reference only (never repeat them):\n${ctx.related.slice(0, RELATED_MAX_CHARS)}\n\n`
     : ''
   return `${related}File: ${ctx.path}${language}\n\n${prefix}${CURSOR}${suffix}`
 }
@@ -281,7 +281,7 @@ export function completeWithPlan(
   return completeFrom(ctx, () => respond(isProse(ctx.languageId) ? PROSE_SYSTEM_PROMPT : SYSTEM_PROMPT, buildUserPrompt(ctx)))
 }
 
-async function completeFrom(ctx: CompletionContext, request: () => Promise<string>): Promise<string> {
+export async function completeFrom(ctx: CompletionContext, request: () => Promise<string>): Promise<string> {
   const before = ctx.prefix.slice(-(PREFIX_CHARS + SECRET_MARGIN_CHARS))
   const after = ctx.suffix.slice(0, SUFFIX_CHARS + SECRET_MARGIN_CHARS)
   // The related declarations are sent too, so they are checked like the rest.

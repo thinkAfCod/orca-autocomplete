@@ -308,7 +308,7 @@ test('declarations from other files are given to a chat model before the file, a
   assert.ok(user.indexOf(related) < user.indexOf('File: src/a.ts'), 'before the file')
   assert.ok(user.indexOf('File: src/a.ts') < user.indexOf('<CURSOR>'))
   const without = bodyOf(buildRequest(openai, ctx)) as { messages: { content: string }[] }
-  assert.ok(!without.messages[1].content.includes('Declarations from other files'))
+  assert.ok(!without.messages[1].content.includes('Related declarations'))
 })
 
 test('the declarations given to the model are capped', () => {

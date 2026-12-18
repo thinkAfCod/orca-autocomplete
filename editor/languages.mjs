@@ -7,8 +7,7 @@
 // Orca allows 16 editors per plugin. The 15 main languages get one each; the 16th, `generic`, takes
 // every other extension and picks the language from the file's content.
 //
-// Files Orca opens itself (.ts, .md, .yaml, .env ...) always open in Orca's own editor; ours is then
-// one click away in the view toggle. Every other file opens here by default.
+// Offer the plugin in the view toggle so search results open in Source at the matching line.
 
 /** @typedef {{ id: string, title: string, dir: string, extensions: string[], filenames?: string[] }} Language */
 
@@ -83,7 +82,7 @@ export function customEditors() {
     extensions: language.extensions,
     ...(language.filenames?.length ? { filenames: language.filenames } : {}),
     entry: `editor/pages/${language.id}.html`,
-    priority: 'default',
+    priority: 'option',
     frame: 'isolated'
   }))
 }

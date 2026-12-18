@@ -330,6 +330,16 @@ export class ChatGptAuth {
       return { sub: claims.sub, ...(typeof claims.email === 'string' && claims.email_verified === true ? { email: claims.email.slice(0, 254).replace(/[\r\n\x00-\x1f]/g, '') } : {}) }
     } catch (e) { if (e instanceof PlanAuthError) throw e; return fail('invalid_identity') }
   }
+  /** A rejected access token must be refreshed before the next generation attempt. */
+  async expireToken(id: string, rejected: string): Promise<void> {
+    await this.exclusive(id, async () => {
+      const registration = await this.read(id)
+      if (registration?.access === rejected) {
+        await this.api.secrets.set(secretKey(id), JSON.stringify({ ...registration, expires: 0 }))
+      }
+    })
+  }
+
   async token(id: string, signal: AbortSignal, force = false): Promise<string> {
     signal.throwIfAborted()
     if (this.attempt?.id === id) fail('sign_in_pending')

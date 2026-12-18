@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -127,5 +127,32 @@ test('requests for a detached or unknown document return null instead of failing
     assert.equal(await manager.request('d1', 'textDocument/hover', {}), null)
   } finally {
     done()
+  }
+})
+
+test('workspace signatures use only synchronized references in the attached session and workspace', async () => {
+  const { root, manager, done } = setup()
+  const outside = mkdtempSync(join(tmpdir(), 'orca-outside-'))
+  try {
+    const content = 'const request: Payload = '
+    writeFileSync(join(root, 'use.ts'), content)
+    writeFileSync(join(root, 'Payload.ts'), 'export interface Payload extends Base { privateDetails: number }')
+    writeFileSync(join(outside, 'Escaped.ts'), 'export class Escaped {}')
+    symlinkSync(join(outside, 'Escaped.ts'), join(root, 'Escaped.ts'))
+    await manager.attach({ docId: 'd', language: 'typescript', extensions: ['.ts'], content, modelVersion: 1 }, 'editor')
+    const lookup = (prefix: string, version: number, session = 'editor') =>
+      manager.workspaceSignature(session, prefix, { line: 0, character: prefix.length }, version, AbortSignal.timeout(2000))
+    assert.equal(await lookup(content, 1), 'export interface Payload extends Base')
+    assert.equal(await lookup(content, 2), undefined)
+    assert.equal(await lookup(content, 1, 'other-editor'), undefined)
+    const escaped = 'let x: Escaped'
+    manager.sync('d', escaped, 2)
+    assert.equal(await lookup(escaped, 2), undefined)
+    const slow = 'let x: Slow'
+    manager.sync('d', slow, 3)
+    assert.equal(await lookup(slow, 3), undefined)
+  } finally {
+    done()
+    rmSync(outside, { recursive: true, force: true })
   }
 })

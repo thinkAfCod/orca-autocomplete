@@ -22,7 +22,7 @@ declare module 'orca' {
   export type PlanChoice = { profileId: string; model: string }
   export type PlanProfile = { id: string; label: string; ready: boolean; accountKey?: string }
   export type PlanModel = { id: string; label: string }
-  export type PlanStatus = { profiles: PlanProfile[]; active: PlanChoice | null; paused: boolean }
+  export type PlanStatus = { copilot?: boolean; profiles: PlanProfile[]; active: PlanChoice | null; paused: boolean }
   export type StatsSnapshot = {
     model: string
     /** When counting started (ms since 1970). */
@@ -37,7 +37,12 @@ declare module 'orca' {
       /** Milliseconds; null before the first answer. */
       p50: number | null
       p95: number | null
+      display: { p50: number | null; p95: number | null; samples: number }
+      firstText: { p50: number | null; p95: number | null; samples: number } | null
       samples: number
+      timeout: number
+      cancelled: number
+      empty: number
     }
   }
   export type StatusSnapshot = {
@@ -64,6 +69,8 @@ declare module 'orca' {
     'plan.disconnect': { input: { profileId: string }; output: { message?: string } }
     'plan.models': { input: { profileId: string }; output: { models: PlanModel[]; message?: string } }
     'plan.activate': { input: PlanChoice; output: { ok: boolean; message: string; ms: number | null } }
+    'copilot.login': { input: Record<string, never>; output: { code?: string; message?: string } }
+    'copilot.activate': { input: Record<string, never>; output: { ok: boolean; message: string; ms: number | null } }
     'plan.activateApi': { input: Record<string, never>; output: { ok: boolean; message: string; ms: number | null } }
     'status.get': { input: Record<string, never>; output: StatusSnapshot }
     /** Stores the key in the plugin's encrypted secrets; an empty string removes it. */
@@ -75,11 +82,11 @@ declare module 'orca' {
     }
     /** The editor asks for a language server for its document; the answer says what is running or why not. */
     'lsp.attach': {
-      input: { docId: string; language: string; extensions: string[]; content: string }
+      input: { docId: string; language: string; extensions: string[]; content: string; modelVersion?: number }
       output: { status: LspStatus }
     }
     /** The document's whole new text, so the server stays in step. */
-    'lsp.sync': { input: { docId: string; text: string }; output: Record<string, never> }
+    'lsp.sync': { input: { docId: string; text: string; modelVersion?: number }; output: Record<string, never> }
     /** Any LSP request about the document (the worker adds the document's address). */
     'lsp.request': {
       input: { docId: string; method: string; params: Record<string, unknown> }
@@ -97,7 +104,7 @@ declare module 'orca' {
      * `id` names the suggestion so the editor can report what became of it (`metrics.event`); 0 when there is none.
      */
     'completion.ask': {
-      input: { path: string; languageId: string; prefix: string; suffix: string }
+      input: { path: string; languageId: string; prefix: string; suffix: string; related?: string; modelVersion?: number; cursor?: { line: number; character: number }; manual?: boolean }
       output: { suggestion: string; id: number }
     }
     /**
@@ -111,7 +118,7 @@ declare module 'orca' {
     }
     /** What became of a suggestion the editor showed. Kept on this computer only, for the statistics in the panel. */
     'metrics.event': {
-      input: { id: number; kind: 'shown' | 'accepted' | 'partial' | 'kept' | 'undone' | 'stale' }
+      input: { id: number; displayMs?: number; kind: 'shown' | 'accepted' | 'partial' | 'kept' | 'undone' | 'stale' }
       output: Record<string, never>
     }
     /** How the suggestions of the model in use have done so far. */
@@ -136,7 +143,9 @@ declare module 'orca' {
     }
   }
   interface PluginPanelEvents {
+    'completion.invalidated': Record<string, never>
     'plan.changed': Record<string, never>
+    'copilot.message': { message: string }
     'status.changed': StatusSnapshot
     'editor.settings.changed': { settings: OrcaEditorSettings | null }
     'lsp.diagnostics': { docId: string; diagnostics: unknown[] }

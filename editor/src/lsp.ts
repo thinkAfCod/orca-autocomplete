@@ -69,7 +69,8 @@ export async function startLanguageServer(
         docId,
         language: options.language,
         extensions: options.extensions,
-        content: model.getValue()
+        content: model.getValue(),
+        modelVersion: model.getVersionId()
       })
       return answer.status
     } catch {
@@ -131,7 +132,7 @@ export async function startLanguageServer(
     clearTimeout(syncTimer)
     if (unsent) {
       unsent = false
-      await orca.plugin.request('lsp.sync', { docId, text: model.getValue() })
+      await orca.plugin.request('lsp.sync', { docId, text: model.getValue(), modelVersion: model.getVersionId() })
     }
   }
   model.onDidChangeContent(() => {

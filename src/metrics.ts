@@ -19,10 +19,18 @@ export type ModelStats = {
   stale: number
   /** How long answers took, in ms, newest last; a timeout counts as the time it waited. */
   latency: number[]
+  displayMs?: number[]
+  firstTextMs?: number[]
+  completeMs?: number[]
+  timeout?: number
+  cancelled?: number
+  empty?: number
 }
+export type RequestOutcome = 'timeout' | 'cancelled' | 'empty'
 export type Stats = { since: number; models: Record<string, ModelStats> }
 
-export type Summary = Omit<ModelStats, 'latency'> & { p50: number | null; p95: number | null; samples: number }
+type Timing = { p50: number | null; p95: number | null; samples: number }
+export type Summary = Record<EventKind | RequestOutcome, number> & Timing & { firstText: Timing | null; display: Timing }
 
 // Enough samples for a p95 to mean something, few enough to stay small in storage.
 const LATENCY_SAMPLES = 50
@@ -50,7 +58,9 @@ export function isStats(value: unknown): value is Stats {
       entry !== null &&
       EVENT_KINDS.every((kind) => isCount((entry as Record<string, unknown>)[kind])) &&
       Array.isArray(entry.latency) &&
-      entry.latency.every(isCount)
+      entry.latency.every(isCount) &&
+      [entry.completeMs, entry.firstTextMs, entry.displayMs].every((samples) => samples === undefined || (Array.isArray(samples) && samples.every(isCount))) &&
+      [entry.timeout, entry.cancelled, entry.empty].every((count) => count === undefined || isCount(count))
   )
 }
 
@@ -69,8 +79,12 @@ export function bump(stats: Stats, key: string, kind: EventKind): Stats {
   return updated(stats, key, (entry) => ({ ...entry, [kind]: entry[kind] + 1 }))
 }
 
-export function withLatency(stats: Stats, key: string, ms: number): Stats {
-  return updated(stats, key, (entry) => ({ ...entry, latency: [...entry.latency, Math.round(ms)].slice(-LATENCY_SAMPLES) }))
+export function withTime(stats: Stats, key: string, stage: 'completeMs' | 'firstTextMs' | 'displayMs', ms: number): Stats {
+  return updated(stats, key, (entry) => ({ ...entry, [stage]: [...(entry[stage] ?? []), Math.round(ms)].slice(-LATENCY_SAMPLES) }))
+}
+
+export function withOutcome(stats: Stats, key: string, outcome: RequestOutcome): Stats {
+  return updated(stats, key, (entry) => ({ ...entry, [outcome]: (entry[outcome] ?? 0) + 1 }))
 }
 
 /** Nearest-rank percentile (`p` from 0 to 100); null when there are no samples. */
@@ -83,7 +97,11 @@ export function percentile(samples: readonly number[], p: number): number | null
   return sorted[Math.min(rank, sorted.length) - 1]
 }
 
-export function summarize(stats: Stats, key: string): Summary {
-  const { latency, ...counts } = stats.models[key] ?? emptyModel()
-  return { ...counts, p50: percentile(latency, 50), p95: percentile(latency, 95), samples: latency.length }
+function timing(samples: number[]): Timing {
+  return { p50: percentile(samples, 50), p95: percentile(samples, 95), samples: samples.length }
+}
+
+export function summarize(stats: Stats, key: string, streaming = false): Summary {
+  const { latency: _legacy, completeMs = [], firstTextMs = [], displayMs = [], timeout = 0, cancelled = 0, empty = 0, ...counts } = stats.models[key] ?? emptyModel()
+  return { ...counts, timeout, cancelled, empty, ...timing(completeMs), display: timing(displayMs), firstText: streaming ? timing(firstTextMs) : null }
 }

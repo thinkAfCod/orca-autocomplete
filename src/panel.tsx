@@ -19,8 +19,8 @@ import {
   Skeleton,
   Spinner,
   Stack,
-  storage,
   Switch,
+  storage,
   Tab,
   Tabs,
   Text,
@@ -30,6 +30,7 @@ import {
   type StatsSnapshot,
   type StatusSnapshot
 } from 'orca'
+import { COMPLETION_MODES, completionMode, type CompletionMode } from './status.ts'
 import { parseFormat } from './complete.ts'
 import { errorMessage, hostOf } from './explain.ts'
 import { pickLocale, translator } from './i18n.ts'
@@ -54,7 +55,7 @@ const RESET_CONFIRM_MS = 4000
 
 type Outcome = { ok: boolean; message: string; ms: number | null }
 
-const providerChoice = atom<PresetId | 'chatgpt-plan'>('openai')
+const providerChoice = atom<PresetId | 'chatgpt-plan' | 'copilot'>('openai')
 const planStatus = atom<PlanStatus | null>(null)
 const planProfile = atom('')
 const planModel = atom('')
@@ -109,6 +110,7 @@ async function loadPlan(): Promise<void> {
   if (result.paused) set(providerOpen, true)
   if (!planInitialized) {
     planInitialized = true
+    if (result.copilot) set(providerChoice, 'copilot')
     if (result.active) {
       set(providerChoice, 'chatgpt-plan')
       set(planProfile, result.active.profileId)
@@ -184,11 +186,12 @@ async function activatePlan(): Promise<void> {
 
 const status = atom<StatusSnapshot | null>(null)
 const stats = atom<StatsSnapshot | null>(null)
-const enabled = atom(true)
+const mode = atom<CompletionMode>('auto')
 const presetId = atom<PresetId>('openai')
 const baseUrl = atom('')
 const model = atom('')
 const draftKey = atom('')
+const workspaceSignatures = atom(false)
 const savedTimeout = atom<number | null>(null)
 const draftTimeout = atom<string | null>(null)
 const savingTimeout = atom(false)
@@ -219,7 +222,8 @@ async function loadSettings(): Promise<void> {
   const format = parseFormat(saved.format)
   const url = String(saved.baseUrl ?? '')
   const name = String(saved.model ?? '')
-  set(enabled, saved.enabled !== false)
+  set(mode, completionMode(saved))
+  set(workspaceSignatures, saved.workspaceSignatures === true)
   set(savedTimeout, completionTimeout(saved.completionTimeoutMs))
   // Why only when the provider itself changed: this also runs when any other setting changes (the on/off switch, or
   // the first of the three writes of a save), and what the person has picked and not saved yet must survive that.
@@ -227,7 +231,7 @@ async function loadSettings(): Promise<void> {
   if (provider !== read(savedProvider)) {
     set(savedProvider, provider)
     set(presetId, presetFor(format, url).id)
-    if (read(providerChoice) !== 'chatgpt-plan') set(providerChoice, presetFor(format, url).id)
+    if (read(providerChoice) !== 'chatgpt-plan' && read(providerChoice) !== 'copilot') set(providerChoice, presetFor(format, url).id)
     set(baseUrl, url)
     set(model, name)
   }
@@ -342,7 +346,7 @@ export function setup(ctx: PanelContext): void {
     set(status, snapshot)
     void loadUsage().catch(() => undefined)
     void loadStats().catch(() => undefined)
-    if (canLoadModels(snapshot.hasKey)) {
+    if (read(providerChoice) !== 'copilot' && canLoadModels(snapshot.hasKey)) {
       await loadModels()
     }
   })().catch((error: unknown) => set(loadError, errorMessage(error)))
@@ -352,6 +356,7 @@ export function setup(ctx: PanelContext): void {
   ctx.signal.addEventListener('abort', () => clearInterval(loginTimer), { once: true })
   ctx.subscriptions.push(
     { dispose: () => clearInterval(loginTimer) },
+    plugin.on('copilot.message', ({ message }) => set(copilotNotice, message)),
     plugin.on('plan.changed', () => void loadPlan().catch(() => set(planMessage, tr('plan.error.request')))),
     plugin.on('status.changed', (snapshot) => {
       set(status, snapshot)
@@ -368,6 +373,11 @@ export function setup(ctx: PanelContext): void {
 
 function choosePreset(id: string): void {
   set(outcome, null)
+  if (id === 'copilot') {
+    set(providerChoice, id)
+    forgetModels()
+    return
+  }
   if (id === 'chatgpt-plan') {
     set(providerChoice, 'chatgpt-plan')
     forgetModels()
@@ -406,7 +416,7 @@ async function saveAndTest(): Promise<void> {
   set(outcome, null)
   // Why read first: each write below tells the panel the settings changed, and nothing read after that is sure
   // to still be what the person chose.
-  const hadActivePlan = Boolean(read(planStatus)?.active)
+  const hadActivePlan = Boolean(read(planStatus)?.active || read(planStatus)?.copilot)
   const chosen = { format: presetById(read(presetId)).format, baseUrl: read(baseUrl).trim(), model: read(model).trim() }
   try {
     await settings.set('format', chosen.format)
@@ -460,7 +470,7 @@ function Notice() {
       </Callout>
     )
   }
-  if (current?.state === 'setup' && read(providerChoice) !== 'chatgpt-plan') {
+  if (current?.state === 'setup' && read(providerChoice) !== 'copilot' && read(providerChoice) !== 'chatgpt-plan') {
     const needsKey = presetById(read(presetId)).keyKind === 'required'
     return (
       <Callout tone="warning" icon="info" title={tr('setup.title')}>
@@ -840,6 +850,46 @@ function CompletionTimeoutField() {
   )
 }
 
+const copilotMessage = atom('')
+const copilotNotice = atom('')
+
+async function connectCopilot(login: boolean) {
+  if (read(testing)) return
+  set(testing, true)
+  set(outcome, null)
+  try {
+    if (login) {
+      const result = await plugin.request('copilot.login', {})
+      set(copilotMessage, result.message ?? (result.code ? tr('copilot.code', { code: result.code }) : tr('copilot.ready')))
+    } else {
+      const result = await plugin.request('copilot.activate', {})
+      set(outcome, result)
+      if (result.ok) {
+        set(copilotMessage, '')
+        set(providerOpen, false)
+        await loadPlan()
+      }
+    }
+  } catch {
+    set(outcome, { ok: false, message: tr('copilot.error'), ms: null })
+  } finally {
+    set(testing, false)
+  }
+}
+
+function CopilotForm() {
+  const busy = read(testing)
+  return (
+    <Stack gap="md">
+      <Text muted size="sm">{tr('copilot.description')}</Text>
+      <Button variant="ghost" disabled={busy} onPress={() => void connectCopilot(true)}>{tr('copilot.login')}</Button>
+      {read(copilotNotice) ? <Text>{read(copilotNotice)}</Text> : null}
+      {read(copilotMessage) ? <Text>{read(copilotMessage)}</Text> : null}
+      <Button icon="check" disabled={busy} onPress={() => void connectCopilot(false)}>{busy ? tr('testing') : tr('saveTest')}</Button>
+    </Stack>
+  )
+}
+
 function ProviderForm(props: { hasKey: boolean }) {
   const busy = read(testing)
   return (
@@ -848,10 +898,10 @@ function ProviderForm(props: { hasKey: boolean }) {
         label={tr('provider')}
         disabled={busy}
         value={read(providerChoice)}
-        options={[{ value: 'chatgpt-plan', label: tr('plan.provider') }, ...PRESETS.map((p) => ({ value: p.id, label: tr(`preset.${p.id}`) }))]}
+        options={[{ value: 'copilot', label: 'GitHub Copilot' }, { value: 'chatgpt-plan', label: tr('plan.provider') }, ...PRESETS.map((p) => ({ value: p.id, label: tr(`preset.${p.id}`) }))]}
         onChange={choosePreset}
       />
-      {read(providerChoice) === 'chatgpt-plan' ? <PlanForm /> : <Stack gap="md">
+      {read(providerChoice) === 'chatgpt-plan' ? <PlanForm /> : read(providerChoice) === 'copilot' ? <CopilotForm /> : <Stack gap="md">
       <BaseUrlField />
       <KeyField hasKey={props.hasKey} />
       <ModelField hasKey={props.hasKey} />
@@ -859,6 +909,8 @@ function ProviderForm(props: { hasKey: boolean }) {
         {busy ? tr('testing') : tr('saveTest')}
       </Button>
       </Stack>}
+      {read(providerChoice) !== 'copilot' ? <Switch label={tr('workspaceSignatures')} checked={read(workspaceSignatures)}
+        onChange={(checked) => void settings.set('workspaceSignatures', checked)} /> : null}
       <CompletionTimeoutField />
     </Stack>
   )
@@ -883,7 +935,12 @@ function day(ms: number): string {
 function Statistics() {
   const data = read(stats)
   const s = data?.summary
-  const hasData = s !== undefined && s.shown + s.accepted + s.partial + s.stale + s.samples > 0
+  const hasData = s !== undefined && s.shown + s.accepted + s.partial + s.stale + (s.firstText?.samples ?? 0) + s.samples + s.timeout + s.cancelled + s.empty > 0
+  const latencyValue = (stage: { samples: number; p50: number | null; p95: number | null } | undefined) =>
+    stage?.samples ? tr('stats.latencyValue', { p50: stage.p50!, p95: stage.p95!, count: stage.samples }) : tr('stats.noSamples')
+  const displayRow = { label: tr('stats.display'), value: latencyValue(s?.display) }
+  const first = s?.firstText
+  const firstTextValue = first ? latencyValue(first) : tr('stats.notApplicable')
   const confirming = read(confirmingReset)
   return (
     <Collapsible title={tr('stats.title')}>
@@ -899,7 +956,12 @@ function Statistics() {
                 { label: tr('stats.kept'), value: tr('stats.ofAccepted', { count: s.kept, percent: percent(s.kept, s.accepted) }) },
                 { label: tr('stats.undone'), value: s.undone },
                 { label: tr('stats.stale'), value: s.stale },
-                ...(s.p50 !== null && s.p95 !== null ? [{ label: tr('stats.latency'), value: tr('stats.latencyValue', { p50: s.p50, p95: s.p95 }) }] : [])
+                { label: tr('stats.latency'), value: latencyValue(s) },
+                { label: tr('stats.firstText'), value: firstTextValue },
+                displayRow,
+                { label: tr('stats.timeout'), value: s.timeout },
+                { label: tr('stats.cancelled'), value: s.cancelled },
+                { label: tr('stats.empty'), value: s.empty }
               ]}
             />
             <Text muted size="sm">{tr('stats.since', { date: day(data.since) })}</Text>
@@ -910,7 +972,10 @@ function Statistics() {
             </Row>
           </Stack>
         ) : (
-          <Text muted size="sm">{tr('stats.none')}</Text>
+          <Stack gap="xs">
+            <Text muted size="sm">{tr('stats.none')}</Text>
+            {s && <KeyValue label={tr('stats.title')} items={[{ label: tr('stats.firstText'), value: firstTextValue }, displayRow]} />}
+          </Stack>
         )}
       </Stack>
     </Collapsible>
@@ -954,10 +1019,11 @@ export default function Panel() {
       ) : read(loadError) === null ? (
         <Skeleton shape="text" lines={1} label={tr('loading')} />
       ) : null}
-      <Switch
-        label={tr('switch')}
-        checked={read(enabled)}
-        onChange={(checked) => void settings.set('enabled', checked)}
+      <Select
+        label={tr('completionMode.label')}
+        value={read(mode)}
+        options={COMPLETION_MODES.map((value) => ({ value, label: tr(`completionMode.${value}`) }))}
+        onChange={(value) => void settings.set('completionMode', value)}
       />
       <Notice />
       {plan?.active ? <Stack gap="xs">
@@ -976,7 +1042,7 @@ export default function Panel() {
       ) : null}
       <Collapsible
         title={tr('provider.title')}
-        description={read(providerChoice) === 'chatgpt-plan' ? summary(tr('plan.provider'), read(planModel)) : summary(
+        description={read(providerChoice) === 'copilot' ? 'GitHub Copilot' : read(providerChoice) === 'chatgpt-plan' ? summary(tr('plan.provider'), read(planModel)) : summary(
           preset.baseUrl === null ? hostOf(read(baseUrl)) : tr(`preset.${preset.id}`),
           read(model)
         )}

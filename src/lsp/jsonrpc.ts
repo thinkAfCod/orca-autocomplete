@@ -7,7 +7,7 @@ export type RpcHandlers = {
   onNotification(method: string, params: unknown): void
 }
 
-type Pending = { resolve(value: unknown): void; reject(error: Error): void }
+type Pending = { cleanup(): void; resolve(value: unknown): void; reject(error: Error): void }
 
 const HEADER_END = Buffer.from('\r\n\r\n')
 const LENGTH_HEADER = /content-length:\s*(\d+)/i
@@ -60,13 +60,20 @@ export class RpcConnection {
     }
   }
 
-  request(method: string, params: unknown): Promise<unknown> {
+  request(method: string, params: unknown, signal?: AbortSignal): Promise<unknown> {
     if (this.closed) {
       return Promise.reject(new Error('the language server is not running'))
     }
     const id = this.nextId++
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject })
+      signal?.throwIfAborted()
+      const cancel = () => {
+        this.pending.delete(id)
+        this.notify('$/cancelRequest', { id })
+        reject(signal?.reason)
+      }
+      signal?.addEventListener('abort', cancel, { once: true })
+      this.pending.set(id, { resolve, reject, cleanup: () => signal?.removeEventListener('abort', cancel) })
       this.send({ jsonrpc: '2.0', id, method, params })
     })
   }
@@ -81,6 +88,7 @@ export class RpcConnection {
   close(reason = 'the language server stopped'): void {
     this.closed = true
     for (const waiting of this.pending.values()) {
+      waiting.cleanup()
       waiting.reject(new Error(reason))
     }
     this.pending.clear()
@@ -105,6 +113,7 @@ export class RpcConnection {
     } else if (typeof message.id === 'number') {
       const waiting = this.pending.get(message.id)
       this.pending.delete(message.id)
+      waiting?.cleanup()
       if (message.error) {
         waiting?.reject(new RpcError(message.error.code, message.error.message))
       } else {

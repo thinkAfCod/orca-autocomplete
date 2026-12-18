@@ -1,5 +1,14 @@
 // What the worker and the panel must agree on about the plugin's state: one place, so they cannot drift apart.
 
+export const COMPLETION_MODES = ['auto', 'manual', 'off'] as const
+export type CompletionMode = typeof COMPLETION_MODES[number]
+
+export function completionMode(settings: Record<string, unknown>): CompletionMode {
+  const mode = settings.completionMode
+  if (mode === 'auto' || mode === 'manual' || mode === 'off') return mode
+  return settings.enabled === false ? 'off' : 'auto'
+}
+
 export const DEFAULT_COMPLETION_TIMEOUT_MS = 1800
 export const MIN_COMPLETION_TIMEOUT_MS = 1000
 export const MAX_COMPLETION_TIMEOUT_MS = 60_000

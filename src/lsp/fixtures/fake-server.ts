@@ -13,6 +13,12 @@ const connection = new RpcConnection((frame) => process.stdout.write(frame), {
     if (method === 'textDocument/hover') {
       return { contents: { kind: 'markdown', value: `hover ${uri} (${documents.get(uri)?.length ?? 0} chars)` } }
     }
+    if (method === 'textDocument/definition') {
+      const position = (params as { position: { line: number; character: number } }).position
+      const name = documents.get(uri)?.split('\n')[position.line]?.slice(position.character).match(/^\w+/)?.[0]
+      if (name === 'Slow') return new Promise(() => {})
+      if (name) return { uri: new URL(name + '.ts', uri).href, range: { start: { line: 0, character: 0 } } }
+    }
     if (method === 'shutdown') {
       return null
     }

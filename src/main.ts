@@ -1,16 +1,17 @@
+import { Copilot } from './copilot.ts'
 import type { OrcaEditorSettings, PlanChoice, PluginEvents } from 'orca'
 import type { Activate, OrcaWorkerApi } from 'orca/worker'
 import { ChatGptAuth, PlanAuthError } from './chatgpt-auth.ts'
 import { PLAN_BASE_URL, PlanResponseError, listPlanModels, respondWithPlan } from './chatgpt-responses.ts'
-import { complete, completeWithPlan, parseFormat, type CompletionContext, type Provider, type ProviderFormat } from './complete.ts'
+import { complete, completeWithPlan, RELATED_MAX_CHARS, isChatFormat, isProse, parseFormat, type CompletionContext, type Provider, type ProviderFormat } from './complete.ts'
 import { asPredictInput, predictEdit } from './nextedit.ts'
 import { errorMessage, explainFailure, hostOf, isLoopbackHost } from './explain.ts'
 import { pickLocale, translator, type Translate } from './i18n.ts'
 import { LspManager } from './lsp/manager.ts'
 import { BENCH_BATCH_SIZE, isExpectedAnswer, listModels, median } from './models.ts'
 import { presetFor, sameAddress } from './presets.ts'
-import { completionTimeout, DEFAULT_COMPLETION_TIMEOUT_MS, STATE_TONES, type State } from './status.ts'
-import { bump, emptyStats, EVENT_KINDS, isStats, summarize, withLatency, type Stats as Metrics } from './metrics.ts'
+import { completionMode, type CompletionMode, completionTimeout, DEFAULT_COMPLETION_TIMEOUT_MS, STATE_TONES, type State } from './status.ts'
+import { bump, emptyStats, EVENT_KINDS, isStats, summarize, withTime, withOutcome, type Stats as Metrics } from './metrics.ts'
 
 const SECRET_KEY = 'apiKey'
 const LOCALE_KEY = 'locale'
@@ -62,9 +63,11 @@ const modelKey = (baseUrl: string, model: string): string => `${hostOf(baseUrl)}
 type Suggestion = { text: string; model: string }
 const NO_SUGGESTION: Suggestion = { text: '', model: '' }
 
-type ApiConfig = { enabled: boolean; completionTimeoutMs: number; provider: Provider; plan?: never }
+type ApiConfig = { copilot?: never; workspaceSignatures: boolean; mode: CompletionMode; completionTimeoutMs: number; provider: Provider; plan?: never }
 type PlanConfig = {
-  enabled: boolean
+  copilot?: never
+  workspaceSignatures: boolean
+  mode: CompletionMode
   completionTimeoutMs: number
   provider: Pick<Provider, 'baseUrl' | 'model'>
   plan: PlanChoice
@@ -72,8 +75,9 @@ type PlanConfig = {
   paused: boolean
   blocked: boolean
 }
-type Config = ApiConfig | PlanConfig
-type PlanSelection = { active: PlanChoice | null; paused: string[] }
+type CopilotConfig = Pick<PlanConfig, 'mode' | 'completionTimeoutMs' | 'provider' | 'workspaceSignatures'> & { copilot: true; plan?: never }
+type Config = ApiConfig | PlanConfig | CopilotConfig
+type PlanSelection = { copilot?: boolean; active: PlanChoice | null; paused: string[] }
 
 const PLAN_LIMIT = 'subscription_sharing_usage_limit_exceeded'
 
@@ -86,8 +90,9 @@ function validPlanChoice(value: unknown): value is PlanChoice {
 
 function planSelection(value: unknown): PlanSelection {
   if (typeof value !== 'object' || value === null) return { active: null, paused: [] }
-  const { active, paused } = value as Partial<PlanSelection>
+  const { active, paused, copilot } = value as Partial<PlanSelection>
   return {
+    ...(copilot === true && !validPlanChoice(active) && { copilot: true }),
     active: validPlanChoice(active) ? active : null,
     paused: Array.isArray(paused) ? paused.filter((id) => typeof id === 'string') : []
   }
@@ -141,7 +146,8 @@ async function readConfig(orca: OrcaWorkerApi): Promise<ApiConfig | null> {
   }
   const format = parseFormat(settings.format)
   return {
-    enabled: settings.enabled !== false,
+    workspaceSignatures: settings.workspaceSignatures === true && settings.languageServers !== false,
+    mode: completionMode(settings),
     completionTimeoutMs: completionTimeout(settings.completionTimeoutMs),
     provider: {
       format,
@@ -153,13 +159,14 @@ async function readConfig(orca: OrcaWorkerApi): Promise<ApiConfig | null> {
   }
 }
 
-function keyMissing(config: ApiConfig): boolean {
+function keyMissing(config: ApiConfig | CopilotConfig): boolean {
+  if (config.copilot) return false
   return presetFor(config.provider.format, config.provider.baseUrl).keyKind === 'required' && !config.provider.apiKey
 }
 
 /** Whether any code leaves the computer, and if so where: what the person most wants to know about a provider. */
 function destinationOf(config: Config | null): 'none' | 'local' | 'remote' {
-  if (!config || !config.enabled || (config.plan ? !config.ready || config.paused || config.blocked : keyMissing(config))) {
+  if (!config || config.mode === 'off' || (config.plan ? !config.ready || config.paused || config.blocked : keyMissing(config))) {
     return 'none'
   }
   return isLoopbackHost(hostOf(config.provider.baseUrl)) ? 'local' : 'remote'
@@ -169,7 +176,7 @@ function stateOf(config: Config | null, stats: Stats): State {
   if (!config) {
     return 'setup'
   }
-  if (!config.enabled) {
+  if (config.mode === 'off') {
     return 'off'
   }
   if (config.plan ? !config.ready : keyMissing(config)) {
@@ -231,12 +238,16 @@ const WORKSPACE_ROOTS_CACHE_MS = 5000
 /** Orca names this computer's own host `local` (older builds leave the host out). Remote hosts are out of reach. */
 const isLocalHost = (hostId: string | null): boolean => hostId === null || hostId === 'local'
 
-const activate: Activate = (orca) => {
+const activate: Activate = async (orca) => {
+  const previous = await orca.settings.get()
+  if (!previous.completionMode) await orca.settings.set('completionMode', completionMode(previous))
   // ponytail: insertion-ordered Map as LRU; swap for a real cache only if hit rate matters.
   const cache = new Map<string, string>()
   const stats: Stats = { suggested: 0, lastMs: null, lastError: null, lastTimeoutMs: null }
   let lastLog = { message: '', at: 0 }
-  let inflight: AbortController | null = null
+  const inflight = new Map<string, AbortController>()
+  const copilot = new Copilot()
+  copilot.onMessage = message => orca.panels.post('copilot.message', { message })
   const auth = new ChatGptAuth(orca)
   let selection = orca.storage.get(PLAN_SELECTION).then(planSelection)
   let selectionWrites = Promise.resolve()
@@ -246,9 +257,10 @@ const activate: Activate = (orca) => {
   const blockedPlans = new Set<string>()
   const quotaPauses = new Set<string>()
   stopPlan = () => {
+    copilot.dispose()
     auth.cancel()
     activationTest?.abort()
-    inflight?.abort()
+    for (const request of inflight.values()) request.abort()
   }
 
   function updateSelection(change: (previous: PlanSelection) => PlanSelection, signal?: AbortSignal): Promise<void> {
@@ -264,17 +276,27 @@ const activate: Activate = (orca) => {
         signal.throwIfAborted()
       }
       selection = Promise.resolve(next)
+      if (previous.copilot && !next.copilot) copilot.dispose()
     })
     selectionWrites = write.catch(() => undefined)
     return write
   }
 
   async function readRuntimeConfig(): Promise<Config | null> {
-    const { active, paused } = await selection
+    const { active, paused, copilot: useCopilot } = await selection
+    if (useCopilot) {
+      const settings = await orca.settings.get()
+      return {
+        copilot: true, workspaceSignatures: false, mode: completionMode(settings),
+        completionTimeoutMs: completionTimeout(settings.completionTimeoutMs),
+        provider: { baseUrl: 'https://github.com', model: 'Copilot' }
+      }
+    }
     if (!active) return readConfig(orca)
     const [settings, ready] = await Promise.all([orca.settings.get(), auth.ready(active.profileId)])
     return {
-      enabled: settings.enabled !== false,
+      workspaceSignatures: settings.workspaceSignatures === true && settings.languageServers !== false,
+      mode: completionMode(settings),
       completionTimeoutMs: completionTimeout(settings.completionTimeoutMs),
       provider: { baseUrl: PLAN_BASE_URL, model: active.model },
       plan: active,
@@ -291,7 +313,9 @@ const activate: Activate = (orca) => {
 
   function resetSuggestionState(): void {
     selectionRevision += 1
-    inflight?.abort()
+    nextEditAbort?.abort()
+    for (const request of inflight.values()) request.abort()
+    orca.panels.post('completion.invalidated', {})
     cache.clear()
     stats.lastMs = null
     stats.lastError = null
@@ -328,7 +352,7 @@ const activate: Activate = (orca) => {
       model: config?.provider.model ?? '',
       destination: destinationOf(config),
       // Why not just the config's key: with no model chosen yet there is no config, and a key may still be saved.
-      hasKey: Boolean(config && !config.plan ? config.provider.apiKey : await savedKey(orca, String((await orca.settings.get('baseUrl')) ?? '')))
+      hasKey: Boolean(config && !config.plan && !config.copilot ? config.provider.apiKey : await savedKey(orca, String((await orca.settings.get('baseUrl')) ?? '')))
     }
   }
 
@@ -419,6 +443,7 @@ const activate: Activate = (orca) => {
   async function runTest(): Promise<{ ok: boolean; message: string; ms: number | null }> {
     const [config, t] = await Promise.all([readRuntimeConfig(), translate()])
     if (config?.plan) return testPlan(config.plan)
+    if (config?.copilot) return testCopilot(false)
     return testApi(config, t, AbortSignal.timeout(TEST_TIMEOUT_MS))
   }
 
@@ -448,14 +473,28 @@ const activate: Activate = (orca) => {
     }
   }
 
-  function completePlan(choice: PlanChoice, context: CompletionContext, signal: AbortSignal): Promise<string> {
+  function testPlanCompletion(choice: PlanChoice, context: CompletionContext, signal: AbortSignal): Promise<string> {
     return completeWithPlan(context, (system, user) => withPlanToken(choice.profileId, signal, (token) =>
       respondWithPlan(token, choice.model, system, user, signal)))
   }
 
+  function completeInlinePlan(choice: PlanChoice, context: CompletionContext, signal: AbortSignal, fetchImpl: typeof fetch, onFirstText: () => void): Promise<string> {
+    return completeWithPlan(context, async (system, user) => {
+      const token = await auth.token(choice.profileId, signal)
+      try {
+        return await respondWithPlan(token, choice.model, system, user, signal, fetchImpl, onFirstText)
+      } catch (error) {
+        if (error instanceof PlanResponseError && error.status === 401) {
+          await auth.expireToken(choice.profileId, token)
+        }
+        throw error
+      }
+    })
+  }
+
   async function handlePlanFailure(profileId: string, error: unknown): Promise<void> {
     if (!(error instanceof PlanResponseError)) return
-    if (error.code === 'subscription_sharing_user_not_eligible' || error.status === 401) blockedPlans.add(profileId)
+    if (error.code === 'subscription_sharing_user_not_eligible') blockedPlans.add(profileId)
     if (error.status === 503 || error.code === 'subscription_sharing_usage_unavailable') {
       const delay = Math.min(30_000, (planBackoff.get(profileId)?.delay ?? 1000) * 2)
       planBackoff.set(profileId, { until: Date.now() + delay, delay })
@@ -478,7 +517,7 @@ const activate: Activate = (orca) => {
     try {
       const startedAt = Date.now()
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(TEST_TIMEOUT_MS)])
-      const answer = await completePlan(choice, TEST_EVENT, signal)
+      const answer = await testPlanCompletion(choice, TEST_EVENT, signal)
       signal.throwIfAborted()
       if (!answer.trim()) return { ok: false, message: t('plan.error.empty'), ms: null }
       const ms = Date.now() - startedAt
@@ -497,6 +536,7 @@ const activate: Activate = (orca) => {
       if (error instanceof PlanResponseError) {
         orca.log(`ChatGPT plan connection test: ${error.code} (HTTP ${error.status})${error.requestId ? `, request ${error.requestId}` : ''}`)
       }
+      if (error instanceof PlanResponseError && error.status === 401) blockedPlans.add(choice.profileId)
       await handlePlanFailure(choice.profileId, error)
       return { ok: false, message: explainPlanFailure(error, t, TEST_TIMEOUT_MS), ms: null }
     } finally {
@@ -505,45 +545,73 @@ const activate: Activate = (orca) => {
   }
 
   /** One suggestion for the text around a cursor; '' when there is none. */
-  async function suggest(event: CompletionContext): Promise<Suggestion> {
+  async function suggest(event: CompletionContext & { manual?: boolean; modelVersion?: number; cursor?: { line: number; character: number } }, sessionId: string, request: AbortSignal): Promise<Suggestion> {
     const revision = selectionRevision
     const config = await readRuntimeConfig()
-    if (revision !== selectionRevision || !config?.enabled || (config.plan ? !config.ready || config.paused || config.blocked : keyMissing(config))) {
+    if (revision !== selectionRevision || !config || config.mode === 'off' || (config.mode === 'manual' && !event.manual) || (config.plan ? !config.ready || config.paused || config.blocked : keyMissing(config))) {
       return NO_SUGGESTION
     }
     if (config.plan && (planBackoff.get(config.plan.profileId)?.until ?? 0) > Date.now()) return NO_SUGGESTION
     const model = planModelKey(config)
+    if (request.aborted) {
+      updateStats((metrics) => bump(metrics, model, 'stale'))
+      return NO_SUGGESTION
+    }
     // Why the provider is in the key: after switching model, the old model's answers must not come back.
     const providerKey = config.plan ? model : `${config.provider.baseUrl}|${config.provider.model}`
-    const key = `${providerKey}\n${event.path}\n${event.prefix.slice(-300)}\n${event.suffix.slice(0, 100)}`
-    const cached = cache.get(key)
-    if (cached !== undefined) {
-      cache.delete(key)
-      cache.set(key, cached)
-      return { text: cached, model }
-    }
-    // Why: only the newest keystroke's answer is ever shown, so stop the older request.
-    inflight?.abort()
-    const controller = new AbortController()
-    inflight = controller
     const startedAt = Date.now()
+    let modelStarted: number | undefined
+    const generationFetch: typeof fetch = (input, init) => {
+      modelStarted = performance.now()
+      return fetch(input, init)
+    }
+    const onFirstText = () => {
+      const elapsed = performance.now() - modelStarted!
+      updateStats((metrics) => withTime(metrics, model, 'firstTextMs', elapsed))
+    }
     const timeoutMs = config.completionTimeoutMs
     try {
-      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)])
-      const suggestion = config.plan ? await completePlan(config.plan, event, signal) : await complete(config.provider, event, signal)
+      const signal = AbortSignal.any([request, AbortSignal.timeout(timeoutMs)])
+      const supportsContext = !config.copilot && !isProse(event.languageId) && (config.plan || isChatFormat(config.provider.format))
+      let related = supportsContext ? event.related : undefined
+      if (supportsContext && config.workspaceSignatures && event.cursor) {
+        const signature = await lsp.workspaceSignature(sessionId, event.prefix, event.cursor, event.modelVersion, signal)
+        signal.throwIfAborted()
+        if (signature) {
+          const combined = related ? related + '\n' + signature : signature
+          if (combined.length <= RELATED_MAX_CHARS) related = combined
+        }
+      }
+      const context = { ...event, related }
+      const key = `${sessionId}\n${providerKey}\n${event.path}\n${event.prefix.slice(-300)}\n${event.suffix.slice(0, 100)}\n${context.languageId}\n${context.related ?? ''}`
+      const cached = cache.get(key)
+      if (cached !== undefined) {
+        cache.delete(key)
+        cache.set(key, cached)
+        return { text: cached, model }
+      }
+      const suggestion = config.copilot
+        ? await copilot.complete(context, signal, () => { modelStarted = performance.now() })
+        : config.plan
+          ? await completeInlinePlan(config.plan, context, signal, generationFetch, onFirstText)
+          : await complete(config.provider, context, signal, generationFetch)
       signal.throwIfAborted()
       if (revision !== selectionRevision) return NO_SUGGESTION
       if (config.plan) planBackoff.delete(config.plan.profileId)
-      stats.lastMs = Date.now() - startedAt
+      const latency = Date.now() - startedAt
+      stats.lastMs = latency
       stats.lastError = null
       stats.lastTimeoutMs = null
       if (!config.plan) void recordUsage(config.provider.baseUrl, config.provider.model, stats.lastMs).catch(() => undefined)
+      if (modelStarted !== undefined) {
+        const elapsed = performance.now() - modelStarted
+        updateStats((metrics) => suggestion ? withTime(metrics, model, 'completeMs', elapsed) : withOutcome(metrics, model, 'empty'))
+      }
       if (!suggestion) {
         void refreshStatus()
         return NO_SUGGESTION
       }
       stats.suggested += 1
-      updateStats((metrics) => withLatency(metrics, model, stats.lastMs ?? 0))
       void refreshStatus()
       cache.set(key, suggestion)
       if (cache.size > CACHE_SIZE) {
@@ -551,24 +619,27 @@ const activate: Activate = (orca) => {
       }
       return { text: suggestion, model }
     } catch (error) {
+      const timedOut = error instanceof Error && error.name === 'TimeoutError'
+      if (modelStarted !== undefined && (timedOut || request.aborted)) {
+        updateStats((metrics) => withOutcome(metrics, model, timedOut ? 'timeout' : 'cancelled'))
+      }
       if (revision !== selectionRevision) return NO_SUGGESTION
-      if (error instanceof Error && error.name === 'TimeoutError') {
+      if (timedOut) {
         // Why: slowness is expected with some providers and is shown on the status item, not logged.
         stats.lastTimeoutMs = timeoutMs
         // Why: a timeout is a real data point; leaving it out would make a slow model look fast.
         if (!config.plan) void recordUsage(config.provider.baseUrl, config.provider.model, timeoutMs).catch(() => undefined)
-        updateStats((metrics) => withLatency(metrics, model, timeoutMs))
         void refreshStatus()
-      } else if (controller.signal.aborted) {
+      } else if (request.aborted) {
         // A newer keystroke asked again, so this answer was never going to be shown.
         updateStats((metrics) => bump(metrics, model, 'stale'))
       } else {
         if (config.plan) await handlePlanFailure(config.plan.profileId, error)
-        logFailure(errorMessage(error))
+        logFailure(config.copilot ? 'Copilot request failed' : errorMessage(error))
         const host = hostOf(config.provider.baseUrl)
         const t = await translate()
         if (revision !== selectionRevision) return NO_SUGGESTION
-        stats.lastError = (config.plan ? explainPlanFailure(error, t, timeoutMs) :
+        stats.lastError = (config.copilot ? t('copilot.error') : config.plan ? explainPlanFailure(error, t, timeoutMs) :
           explainFailure(error, t, host, timeoutMs, config.provider.format)).slice(
           0,
           ERROR_TEXT_CHARS
@@ -577,10 +648,6 @@ const activate: Activate = (orca) => {
         void refreshStatus()
       }
       return NO_SUGGESTION
-    } finally {
-      if (inflight === controller) {
-        inflight = null
-      }
     }
   }
 
@@ -607,14 +674,14 @@ const activate: Activate = (orca) => {
   })
   const lsp = lspManager
 
-  orca.panels.handle('lsp.attach', async (input) => {
+  orca.panels.handle('lsp.attach', async (input, { panel }) => {
     if ((await orca.settings.get('languageServers')) === false) {
       return { status: { state: 'off' as const } }
     }
-    return { status: await lsp.attach(input) }
+    return { status: await lsp.attach(input, panel.id) }
   })
-  orca.panels.handle('lsp.sync', async ({ docId, text }) => {
-    lsp.sync(docId, text)
+  orca.panels.handle('lsp.sync', async ({ docId, text, modelVersion }) => {
+    lsp.sync(docId, text, modelVersion)
     return {}
   })
   orca.panels.handle('lsp.request', async ({ docId, method, params }) => {
@@ -652,9 +719,16 @@ const activate: Activate = (orca) => {
     return { settings: editorLook }
   })
 
-  orca.panels.handle('completion.ask', async (context) => {
-    const { text, model } = await suggest(context)
-    return { suggestion: text, id: text ? remember(model) : 0 }
+  orca.panels.handle('completion.ask', async (event, { panel, signal }) => {
+    inflight.get(panel.id)?.abort()
+    const controller = new AbortController()
+    inflight.set(panel.id, controller)
+    try {
+      const { text, model } = await suggest(event, panel.id, AbortSignal.any([controller.signal, signal]))
+      return { suggestion: text, id: text ? remember(model) : 0 }
+    } finally {
+      if (inflight.get(panel.id) === controller) inflight.delete(panel.id)
+    }
   })
 
   // The next edit, asked of the model only when the person turned it on and the provider is a chat one. It
@@ -663,13 +737,14 @@ const activate: Activate = (orca) => {
   let nextEditAskedAt = 0
   orca.panels.handle('edits.predict', async (raw) => {
     const none = { edit: null }
+    const revision = selectionRevision
     const input = asPredictInput(raw)
     if (!input || (await orca.settings.get('nextEdit')) !== true || Date.now() - nextEditAskedAt < NEXT_EDIT_MIN_GAP_MS) {
       return none
     }
     const config = await readRuntimeConfig()
     // Why no format check here: predictEdit answers nothing for a provider that only fills in the middle.
-    if (!config?.enabled || config.plan || keyMissing(config)) {
+    if (revision !== selectionRevision || !config || config.mode === 'off' || config.plan || config.copilot || keyMissing(config)) {
       return none
     }
     nextEditAskedAt = Date.now()
@@ -678,7 +753,8 @@ const activate: Activate = (orca) => {
     nextEditAbort = controller
     try {
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(NEXT_EDIT_TIMEOUT_MS)])
-      return { edit: await predictEdit(config.provider, input, signal) }
+      const edit = await predictEdit(config.provider, input, signal)
+      return { edit: signal.aborted ? null : edit }
     } catch (error) {
       // A newer ask or a slow answer is expected; anything else is worth a line in the log.
       if (!controller.signal.aborted && !(error instanceof Error && error.name === 'TimeoutError')) {
@@ -692,11 +768,16 @@ const activate: Activate = (orca) => {
     }
   })
 
-  orca.panels.handle('metrics.event', async ({ id, kind }) => {
+  orca.panels.handle('metrics.event', async ({ id, kind, displayMs }) => {
     const model = suggestionModels.get(id)
     // Why check: the message comes from a page, so an unknown id or kind is ignored rather than trusted.
     if (model && EVENT_KINDS.includes(kind)) {
-      updateStats((metrics) => bump(metrics, model, kind))
+      updateStats((metrics) => {
+        const counted = bump(metrics, model, kind)
+        return kind === 'shown' && displayMs !== undefined && Number.isFinite(displayMs) && displayMs >= 0
+          ? withTime(counted, model, 'displayMs', displayMs)
+          : counted
+      })
     }
     return {}
   })
@@ -707,7 +788,7 @@ const activate: Activate = (orca) => {
     await statsQueue
     const stored = await orca.storage.get(STATS_KEY)
     const metrics = isStats(stored) ? stored : emptyStats(Date.now())
-    return { model, since: metrics.since, summary: summarize(metrics, model) }
+    return { model, since: metrics.since, summary: summarize(metrics, model, Boolean(config?.plan)) }
   })
 
   orca.panels.handle('stats.reset', async () => {
@@ -719,8 +800,8 @@ const activate: Activate = (orca) => {
   orca.panels.handle('status.get', () => snapshot())
 
   orca.panels.handle('plan.status', async () => {
-    const [{ active, paused }, profiles] = await Promise.all([selection, auth.list()])
-    return { active, profiles, paused: active !== null && (paused.includes(active.profileId) || quotaPauses.has(active.profileId)) }
+    const [{ active, paused, copilot }, profiles] = await Promise.all([selection, auth.list()])
+    return { ...(copilot && { copilot }), active, profiles, paused: active !== null && (paused.includes(active.profileId) || quotaPauses.has(active.profileId)) }
   })
 
   orca.panels.handle('plan.login', async ({ profileId }) => {
@@ -779,6 +860,40 @@ const activate: Activate = (orca) => {
     return testPlan({ profileId: choice.profileId, model: choice.model.trim() }, true)
   })
 
+  orca.panels.handle('copilot.login', async () => {
+    try {
+      return { code: await copilot.login() }
+    } catch {
+      return { message: (await translate())('copilot.error') }
+    }
+  })
+
+  async function testCopilot(activateChoice: boolean) {
+    activationTest?.abort()
+    const controller = new AbortController()
+    activationTest = controller
+    const t = await translate()
+    try {
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(TEST_TIMEOUT_MS)])
+      const start = Date.now()
+      const answer = await copilot.complete({ ...TEST_EVENT, manual: true }, signal)
+      signal.throwIfAborted()
+      if (!answer.trim()) return { ok: false, message: t('copilot.empty'), ms: null }
+      if (activateChoice) {
+        await updateSelection(({ paused }) => ({ paused, active: null, copilot: true }), controller.signal)
+        resetSuggestionState()
+        publishPlan()
+      }
+      return { ok: true, message: '', ms: Date.now() - start }
+    } catch {
+      return { ok: false, message: t('copilot.error'), ms: null }
+    } finally {
+      if (activationTest === controller) activationTest = null
+    }
+  }
+
+  orca.panels.handle('copilot.activate', () => testCopilot(true))
+
   orca.panels.handle('plan.activateApi', async () => {
     activationTest?.abort()
     const controller = new AbortController()
@@ -790,7 +905,7 @@ const activate: Activate = (orca) => {
       if (controller.signal.aborted) return { ok: false, message: t('plan.error.cancelled'), ms: null }
       if (result.ok) {
         try {
-          await updateSelection((current) => current.active ? { ...current, active: null } : current, controller.signal)
+          await updateSelection((current) => current.active || current.copilot ? { paused: current.paused, active: null } : current, controller.signal)
         } catch (error) {
           if (!controller.signal.aborted) throw error
         }
@@ -890,8 +1005,8 @@ const activate: Activate = (orca) => {
   })
 
   orca.commands.register('toggle', async () => {
-    const enabled = (await orca.settings.get('enabled')) !== false
-    await orca.settings.set('enabled', !enabled)
+    const enabled = completionMode(await orca.settings.get()) !== 'off'
+    await orca.settings.set('completionMode', enabled ? 'off' : 'auto')
     stats.lastError = null
     stats.lastTimeoutMs = null
     await refreshStatus()
@@ -914,7 +1029,10 @@ const activate: Activate = (orca) => {
     }
   }
 
-  orca.settings.onDidChange(() => void refreshStatus())
+  orca.settings.onDidChange(({ key }) => {
+    if (['workspaceSignatures', 'languageServers', 'completionMode', 'baseUrl', 'model', 'format'].includes(key)) resetSuggestionState()
+    void refreshStatus()
+  })
   // Why the filter: usage and statistics are written on every suggestion, and none of it changes the status.
   orca.storage.onDidChange(({ key }) => {
     if (key !== USAGE_KEY && key !== STATS_KEY && key !== PLAN_SELECTION) {

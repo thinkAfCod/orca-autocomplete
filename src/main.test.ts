@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { signatureAt } from './lsp/workspace-signature.ts'
 import activate from './main.ts'
+import { LspManager } from './lsp/manager.ts'
 
 type Json = Record<string, unknown>
 const asked = {
@@ -31,7 +37,8 @@ async function mountWorker(
 ) {
   const settings = { ...initial }
   const store = new Map<string, unknown>([['locale', locale], ...Object.entries(initialStorage)])
-  const handlers = new Map<string, (input: Json) => Promise<unknown>>()
+  const requestContext = (id = 'editor') => ({ panel: { id }, signal: new AbortController().signal })
+  const handlers = new Map<string, (input: Json, context: ReturnType<typeof requestContext>) => Promise<unknown>>()
   const commands = new Map<string, () => Promise<unknown>>()
   const statusUpdates: Json[] = []
   const posts: { event: string; payload: Json }[] = []
@@ -56,7 +63,7 @@ async function mountWorker(
     settings: {
       get: async (key?: string) => (key === undefined ? settings : settings[key]),
       set: async (key: string, value: unknown) => void (settings[key] = value),
-      onDidChange: () => disposable
+      onDidChange: (fn: never) => (listeners.set('settings.changed', fn), disposable)
     },
     storage: {
       get: async (key: string) => store.get(key) ?? null,
@@ -87,10 +94,10 @@ async function mountWorker(
     },
     /** Asks the way the plugin's editor does; the event comes back with `suggestion` set when there is one. */
     async fire(event: Json): Promise<Json> {
-      const { suggestion } = (await handlers.get('completion.ask')!(event)) as { suggestion: string }
+      const { suggestion } = (await handlers.get('completion.ask')!(event, requestContext())) as { suggestion: string }
       return suggestion ? { ...event, suggestion } : event
     },
-    request: (name: string, input: Json = {}) => handlers.get(name)!(input),
+    request: (name: string, input: Json = {}, context = requestContext()) => handlers.get(name)!(input, context),
     emit: (event: string, payload: Json) => listeners.get(event)!(payload),
     command: (name: string) => commands.get(name)!()
   }
@@ -255,7 +262,7 @@ test('a remembered suggestion is not reused after the model changes', async () =
 
 const MODEL = 'localhost:11434|m'
 
-type StatsAnswer = { model: string; summary: { shown: number; accepted: number; partial: number; kept: number; undone: number; stale: number; p50: number | null; samples: number } }
+type StatsAnswer = { model: string; summary: { display: { p50: number | null; p95: number | null; samples: number }; shown: number; accepted: number; partial: number; kept: number; undone: number; stale: number; p50: number | null; samples: number; cancelled: number; empty: number; timeout: number } }
 
 test('each suggestion gets an id, and what the editor reports about it is counted for its model', async () => {
   const restore = stubFetch(200, { choices: [{ message: { content: '42' } }] })
@@ -264,13 +271,15 @@ test('each suggestion gets an id, and what the editor reports about it is counte
     const { suggestion, id } = (await worker.request('completion.ask', asked)) as { suggestion: string; id: number }
     assert.equal(suggestion, '42')
     assert.ok(id > 0)
-    await worker.request('metrics.event', { id, kind: 'shown' })
+    assert.equal(((await worker.request('stats.get')) as StatsAnswer).summary.display.samples, 0)
+    await worker.request('metrics.event', { id, kind: 'shown', displayMs: 275 })
     await worker.request('metrics.event', { id, kind: 'accepted' })
     await worker.request('metrics.event', { id, kind: 'kept' })
     const { model, summary } = (await worker.request('stats.get')) as StatsAnswer
     assert.equal(model, MODEL)
     assert.deepEqual([summary.shown, summary.accepted, summary.kept, summary.undone], [1, 1, 1, 0])
     assert.equal(summary.samples, 1, 'the answer time was recorded')
+    assert.deepEqual(summary.display, { p50: 275, p95: 275, samples: 1 })
   } finally {
     restore()
   }
@@ -313,6 +322,37 @@ test('a request that a newer one replaced is counted as stale, and no id is give
   } finally {
     globalThis.fetch = real
   }
+})
+
+test('split editors independently cancel their network requests and discard late responses', async (t) => {
+  const worker = await mountWorker()
+  const calls: Array<{ signal: AbortSignal; finish: () => void }> = []
+  t.mock.method(globalThis, 'fetch', (_url: string, init: RequestInit) => new Promise<Response>((resolve) => {
+    calls.push({
+      signal: init.signal!,
+      finish: () => resolve(Response.json({ choices: [{ message: { content: 'result' } }] }))
+    })
+  }))
+  async function ask(panel: string, prefix: string, controller = new AbortController()) {
+    const result = worker.request('completion.ask', { ...asked, prefix }, { panel: { id: panel }, signal: controller.signal })
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    return { result, network: calls.at(-1)! }
+  }
+  const a = await ask('left', 'first ')
+  const b = await ask('right', 'first ')
+  const cursor = new AbortController()
+  const replacement = await ask('left', 'second ', cursor)
+  assert.equal(calls.length, 3)
+  assert.ok(a.network.signal.aborted)
+  cursor.abort()
+  assert.ok(replacement.network.signal.aborted)
+  assert.equal(b.network.signal.aborted, false)
+  for (const call of calls) call.finish()
+  assert.deepEqual(await a.result, { id: 0, suggestion: '' })
+  assert.deepEqual(await replacement.result, { id: 0, suggestion: '' })
+  assert.equal((await b.result as { suggestion: string }).suggestion, 'result')
+  const { summary } = await worker.request('stats.get') as StatsAnswer
+  assert.deepEqual([summary.cancelled, summary.samples, summary.timeout, summary.empty], [2, 1, 0, 0])
 })
 
 test('resetting the statistics starts them again from zero', async () => {
@@ -453,13 +493,51 @@ test('the status item is grey when off and red after a failed request', async ()
   }
 })
 
+test('previous on and off choices migrate once and a saved manual choice survives restart', async () => {
+  for (const enabled of [true, false]) {
+    const worker = await mountWorker({ ...baseSettings, enabled })
+    assert.equal(worker.settings.completionMode, enabled ? 'auto' : 'off')
+    const reopened = await mountWorker({ ...worker.settings, completionMode: 'manual' })
+    assert.equal(reopened.settings.completionMode, 'manual')
+  }
+})
+
+test('manual-only gates automatic requests and preserves the next edit setting', async (t) => {
+  const worker = await mountWorker({ ...baseSettings, completionMode: 'manual' })
+  const network = t.mock.method(globalThis, 'fetch', async () => Response.json({ choices: [{ message: { content: 'answer' } }] }))
+  assert.equal((await worker.fire(asked)).suggestion, '')
+  await worker.request('edits.predict', predictInput)
+  assert.equal(network.mock.callCount(), 0)
+  assert.equal((await worker.fire({ ...asked, manual: true })).suggestion, 'answer')
+  worker.settings.nextEdit = true
+  await worker.request('edits.predict', predictInput)
+  assert.equal(network.mock.callCount(), 2)
+})
+
+test('turning the mode off cancels a pending AI next edit and discards its late response', async (t) => {
+  const worker = await mountWorker({ ...baseSettings, nextEdit: true })
+  const started = Promise.withResolvers<AbortSignal>()
+  const response = Promise.withResolvers<Response>()
+  t.mock.method(globalThis, 'fetch', (_url: string, init: RequestInit) => {
+    started.resolve(init.signal!)
+    return response.promise
+  })
+  const result = worker.request('edits.predict', predictInput)
+  const signal = await started.promise
+  worker.settings.completionMode = 'off'
+  worker.emit('settings.changed', { key: 'completionMode' })
+  assert.ok(signal.aborted)
+  response.resolve(Response.json({ choices: [{ message: { content: JSON.stringify(proposal) } }] }))
+  assert.deepEqual(await result, { edit: null })
+})
+
 test('the toggle command flips enabled and updates the status item', async () => {
   const worker = await mountWorker()
   assert.equal(await worker.command('toggle'), 'Autocomplete is off.')
-  assert.equal(worker.settings.enabled, false)
+  assert.equal(worker.settings.completionMode, 'off')
   assert.equal((await worker.lastStatus())?.tone, 'neutral')
   assert.equal(await worker.command('toggle'), 'Autocomplete is on.')
-  assert.equal(worker.settings.enabled, true)
+  assert.equal(worker.settings.completionMode, 'auto')
 })
 
 test('a timeout shows as slow on the status item and is not logged', async () => {
@@ -755,6 +833,8 @@ test('a timeout is recorded as a slow sample, so a slow model never looks fast',
     await new Promise((resolve) => setTimeout(resolve, 20))
     const { usage } = await usageFor(worker, 'http://localhost:11434/v1')
     assert.equal(usage.m.ms, 1800)
+    const { summary } = await worker.request('stats.get') as StatsAnswer
+    assert.deepEqual([summary.timeout, summary.samples, summary.cancelled], [1, 0, 0])
   } finally {
     clearInterval(keepAlive)
     globalThis.fetch = real
@@ -869,4 +949,164 @@ test('a failing provider gives no edit, no error to the editor, and one line in 
   } finally {
     globalThis.fetch = real
   }
+})
+
+test('only chat code sends related declarations and a changed declaration misses the cache', async (t) => {
+  const bodies: string[] = []
+  t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
+    bodies.push(String(options.body))
+    return url.endsWith('/responses') ? planAnswer('answer') : Response.json({ choices: [{ message: { content: 'answer' } }] })
+  })
+  for (const worker of [await mountWorker(), await mountPlanWorker(planChoice)]) {
+    bodies.length = 0
+    for (const related of ['import First', 'import Second']) {
+      assert.equal((await worker.fire({ ...asked, related })).suggestion, 'answer')
+      assert.ok(bodies.at(-1)?.includes(related))
+    }
+    await worker.fire({ ...asked, related: 'import Second' })
+    assert.equal(bodies.length, 2)
+    await worker.fire({ ...asked, related: 'sk-' + 'a'.repeat(35) })
+    assert.equal(bodies.length, 2)
+    await worker.fire({ ...asked, languageId: 'markdown', related: 'import Hidden' })
+    assert.equal(bodies.length, 3)
+    assert.ok(!bodies[2].includes('import Hidden'))
+  }
+  const fim = await mountWorker({ ...baseSettings, format: 'ollama' })
+  bodies.length = 0
+  await fim.fire({ ...asked, related: 'sk-' + 'a'.repeat(35) })
+  assert.equal(bodies.length, 1)
+  assert.equal(JSON.parse(bodies[0]).prompt, asked.prefix)
+})
+
+test('only a sent request yielding no suggestion counts as empty', async (t) => {
+  const worker = await mountWorker()
+  const net = t.mock.method(globalThis, 'fetch', async () => Response.json({ choices: [] }))
+  await worker.fire({ ...asked, prefix: 'const token = "sk-abcdefghijklmnopqrstuvwxyz0123456789"' })
+  await worker.fire(asked)
+  assert.equal(net.mock.callCount(), 1)
+  const { summary } = await worker.request('stats.get') as StatsAnswer
+  assert.deepEqual([summary.empty, summary.samples, summary.timeout, summary.cancelled], [1, 0, 0, 0])
+})
+
+test('a rejected plan generation waits for the next trigger before using a refreshed token', async (t) => {
+  const worker = await mountPlanWorker(planChoice)
+  const key = `chatgpt.profile.${planProfileId}`
+  worker.secrets[key] = JSON.stringify({ ...JSON.parse(worker.secrets[key]), refresh: 'refresh' })
+  const authorizations: string[] = []
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/responses')) {
+      const bearer = new Headers(init.headers).get('authorization')!
+      authorizations.push(bearer)
+      return bearer === 'Bearer fresh' ? planAnswer('restored') : new Response(null, { status: 401 })
+    }
+    return Response.json({ access_token: 'fresh', expires_in: 3600, token_type: 'Bearer' })
+  })
+  assert.equal((await worker.fire(asked)).suggestion, '')
+  assert.deepEqual(authorizations, ['Bearer test-access'])
+  assert.equal((await worker.request('stats.get') as StatsAnswer).summary.samples, 0)
+  assert.equal((await worker.fire(asked)).suggestion, 'restored')
+  assert.deepEqual(authorizations, ['Bearer test-access', 'Bearer fresh'])
+  assert.equal((await worker.request('stats.get') as StatsAnswer).summary.samples, 1)
+})
+
+test('plan timing records the first nonempty text before returning the completed suggestion', async (t) => {
+  const worker = await mountPlanWorker(planChoice)
+  let now = 100
+  t.mock.method(performance, 'now', () => now)
+  const connected = Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>()
+  t.mock.method(globalThis, 'fetch', async () => new Response(new ReadableStream({
+    start(controller) { connected.resolve(controller) }
+  })))
+  const fetchSuggestion = worker.fire(asked)
+  const stream = await connected.promise
+  const send = async (elapsed: number, frame: string) => {
+    now = 100 + elapsed
+    stream.enqueue(new TextEncoder().encode(frame + '\n\n'))
+    await new Promise<void>((resolve) => setImmediate(resolve))
+  }
+  const summary = async () => (await worker.request('stats.get') as {
+    summary: { firstText: { p50: number | null; p95: number | null; samples: number }; samples: number; p50: number | null }
+  }).summary
+  await send(10, ': heartbeat')
+  await send(20, 'data: {"type":"response.output_text.delta","delta":""}')
+  assert.equal((await summary()).firstText.samples, 0)
+  await send(35, 'data: {"type":"response.output_text.delta","delta":" "}')
+  await send(70, 'data: {"type":"response.output_text.delta","delta":"foo"}')
+  assert.deepEqual((await summary()).firstText, { p50: 35, p95: 35, samples: 1 })
+  assert.equal((await summary()).samples, 0)
+  await send(90, 'data: {"type":"response.completed","response":{"status":"completed"}}')
+  assert.equal((await fetchSuggestion).suggestion.trim(), 'foo')
+  assert.equal((await summary()).p50, 90)
+})
+
+test('workspace signature lookup is opt-in and shares the one generation deadline', async (t) => {
+  let signature: string | undefined = 'type Payload = number'
+  let budget: AbortSignal | undefined
+  const lookup = t.mock.method(LspManager.prototype, 'workspaceSignature', async (_session, _prefix, _cursor, _version, signal) => {
+    budget = signal
+    return signature
+  })
+  const bodies: string[] = []
+  t.mock.method(globalThis, 'fetch', async (_url, options: RequestInit) => {
+    if (budget) assert.equal(options.signal, budget)
+    bodies.push(String(options.body))
+    return Response.json({ choices: [{ message: { content: 'answer' } }] })
+  })
+  const event = { ...asked, related: 'import Payload', cursor: { line: 0, character: asked.prefix.length }, modelVersion: 1 }
+  await (await mountWorker()).fire(event)
+  assert.equal(lookup.mock.callCount(), 0)
+  const worker = await mountWorker({ ...baseSettings, workspaceSignatures: true })
+  await worker.fire(event)
+  assert.ok(bodies[1].includes(signature))
+  signature = undefined
+  await worker.fire(event)
+  assert.ok(bodies[2].includes('import Payload'))
+  signature = 'type Secret = "sk-' + 'a'.repeat(36) + '"'
+  await worker.fire(event)
+  assert.equal(bodies.length, 3)
+})
+
+test('the outgoing prompt carries the complete workspace type alias or just the same-file context', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'orca-alias-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const target = join(dir, 'types.ts')
+  const source = join(dir, 'use.ts')
+  await writeFile(source, 'const item: Payload = ')
+  const location = { uri: pathToFileURL(target).href, range: { start: { line: 0, character: 12 } } }
+  t.mock.method(LspManager.prototype, 'workspaceSignature', () => signatureAt(dir, pathToFileURL(source).href, location, 'Payload'))
+  const prompts: string[] = []
+  t.mock.method(globalThis, 'fetch', async (_url, init: RequestInit) => {
+    prompts.push(JSON.parse(String(init.body)).messages.at(-1).content)
+    return Response.json({ choices: [{ message: { content: 'answer' } }] })
+  })
+  const worker = await mountWorker({ ...baseSettings, workspaceSignatures: true })
+  const event = { ...asked, related: 'import Payload', cursor: { line: 0, character: asked.prefix.length }, modelVersion: 1 }
+  const alias = 'export type Payload = { id: string; tags?: string[] }'
+  await writeFile(target, alias)
+  await worker.fire(event)
+  assert.ok(prompts[0].includes(alias))
+  for (const declaration of ['export type Payload = {\n id: string\n}', alias + ' const unrelated = 42', alias.padStart(501)]) {
+    await writeFile(target, declaration)
+    await worker.fire({ ...event, suffix: declaration.length.toString() })
+    assert.ok(prompts.at(-1)?.includes('import Payload'))
+    assert.ok(!prompts.at(-1)?.includes('export type Payload'))
+  }
+})
+
+test('Copilot only replaces the current provider after a usable completion and survives restart', async t => {
+  const { Copilot } = await import('./copilot.ts')
+  let answer = ''
+  t.mock.method(Copilot.prototype, 'complete', async () => answer)
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ choices: [{ message: { content: 'existingAnswer' } }] }))
+  const worker = await mountWorker()
+  assert.equal((await worker.request('copilot.activate') as Json).ok, false)
+  assert.equal((await worker.fire(asked)).suggestion, 'existingAnswer')
+  answer = 'fromCopilot'
+  assert.equal((await worker.request('copilot.activate') as Json).ok, true)
+  const reopened = await mountWorker({ ...baseSettings, nextEdit: true }, {}, 'en', Object.fromEntries(worker.store))
+  assert.equal((await reopened.request('plan.status') as Json).copilot, true)
+  assert.equal((await reopened.fire(asked)).suggestion, answer)
+  assert.deepEqual(await reopened.request('edits.predict', predictInput), { edit: null })
+  assert.equal((await reopened.request('plan.activateApi') as Json).ok, true)
+  assert.equal((await reopened.fire(asked)).suggestion, 'existingAnswer')
 })

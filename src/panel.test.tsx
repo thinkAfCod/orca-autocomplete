@@ -20,7 +20,7 @@ const status = {
 const statistics = {
   model: 'api.openai.com|gpt-4o-mini',
   since: 1_760_000_000_000,
-  summary: { shown: 120, accepted: 31, partial: 9, kept: 24, undone: 7, stale: 12, p50: 480, p95: 1210, samples: 50 }
+  summary: { shown: 120, accepted: 31, partial: 9, kept: 24, undone: 7, stale: 12, p50: 480, p95: 1210, samples: 50, display: { p50: 600, p95: 1300, samples: 39 }, firstText: null, timeout: 3, cancelled: 7, empty: 4 }
 }
 const requests = {
   'plan.status': { profiles: [], active: null, paused: false },
@@ -65,7 +65,10 @@ test('the statistics read as labelled numbers, with the share of what was shown 
       ['Still there after 30 s', '24 (77% of those accepted)'],
       ['Removed or changed afterwards', 7],
       ['Arrived too late to show', 12],
-      ['Answer time', '480 ms median · 95% within 1210 ms']
+      ['Complete response time', '480 ms median · 95% within 1210 ms · 50 samples'],
+      ['First text delta', 'Not applicable'],
+      ['Time to first display', '600 ms median · 95% within 1300 ms · 39 samples'],
+      ['Timed out', 3], ['Cancelled', 7], ['Empty results', 4]
     ]
   )
   assert.deepEqual([...drawn.errors, ...drawn.warnings], [])
@@ -114,7 +117,7 @@ test('turning suggestions off and on keeps a model that was picked and not saved
   await drawn.toggle({ type: 'Collapsible', label: 'Provider settings' })
   const picker = { type: 'Select', label: 'Models from your provider' }
   await drawn.select(picker, 'claude-haiku-4-5')
-  await drawn.toggle({ type: 'Switch', label: 'Suggest as I type' })
+  await drawn.select({ type: 'Select', label: 'Completion mode' }, 'off')
   assert.equal(drawn.valueOf(picker), 'claude-haiku-4-5')
   await drawn.unmount()
 })
@@ -218,5 +221,22 @@ test('switching from a ChatGPT account tests the API before clearing the active 
   assert.equal(requested(host, 'plan.deactivate'), 0)
   assert.equal(requested(host, 'provider.test'), 0)
   assert.ok(drawn.find({ type: 'Callout', text: /ChatGPT remains active/ }))
+  await drawn.unmount()
+})
+
+test('GitHub Copilot shows the device code and tests without overwriting API settings', async () => {
+  const host = mockHost({ settings, requests: {
+    ...requests, 'copilot.login': { code: 'ABCD-EFGH' }, 'copilot.activate': { ok: true, ms: 123, message: '' }
+  } })
+  const drawn = await mount(panel, { host, locale: 'en-US' })
+  await drawn.toggle({ type: 'Collapsible', label: 'Provider settings' })
+  await drawn.select({ type: 'Select', label: 'Provider' }, 'copilot')
+  assert.equal(drawn.find({ type: 'Select', label: 'Models from your provider' }), null)
+  await drawn.press({ type: 'Button', text: 'Sign in with GitHub' })
+  assert.ok(drawn.find({ type: 'Text', text: /ABCD-EFGH/ }))
+  await drawn.press({ type: 'Button', text: 'Save and test' })
+  assert.equal(requested(host, 'copilot.activate'), 1)
+  assert.equal(requested(host, 'key.set'), 0)
+  assert.equal(host.data().settings.model, settings.model)
   await drawn.unmount()
 })

@@ -121,13 +121,14 @@ export async function locateFile(
   const size = Buffer.byteLength(content, 'utf8')
   const deadline = Date.now() + (options.budgetMs ?? BUDGET_MS)
   let visited = 0
+  let exhaustedBudget = false
   const matches: { path: string; root: string }[] = []
   const others: Candidate[] = []
 
   // Why breadth-first: the file being edited is nearly always close to the workspace root, so a huge
   // tree (a home folder used as a workspace) must not use up the time before the shallow files are seen.
   const queue = roots.map((root) => ({ root, directory: root }))
-  for (let next = 0; next < queue.length; next += 1) {
+  search: for (let next = 0; next < queue.length; next += 1) {
     const { root, directory } = queue[next]
     let entries
     try {
@@ -137,7 +138,8 @@ export async function locateFile(
     }
     for (const entry of entries) {
       if (Date.now() > deadline || visited > (options.maxFiles ?? MAX_FILES_VISITED)) {
-        break
+        exhaustedBudget = true
+        break search
       }
       const path = join(directory, entry.name)
       if (entry.isDirectory()) {
@@ -165,7 +167,7 @@ export async function locateFile(
     }
   }
   if (matches.length === 1) {
-    return { status: 'found', ...matches[0] }
+    return exhaustedBudget ? { status: 'found', ...matches[0], approximate: true } : { status: 'found', ...matches[0] }
   }
   if (matches.length > 1) {
     return { status: 'ambiguous' }

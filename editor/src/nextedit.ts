@@ -6,6 +6,7 @@
 // in the other places is offered, one at a time, with no model. Then, only when the person turned it on, the
 // model is asked what comes next. Either way nothing is applied until the person says so.
 import type * as Monaco from 'monaco-editor/esm/vs/editor/edcore.main'
+import { completionMode } from '../../src/status.ts'
 import { describeChange } from './changed-lines.ts'
 import { smallestEdit } from './edits.ts'
 import { nextOccurrence, repeatRename, type NextEdit, type Rename } from './repeat.ts'
@@ -64,6 +65,12 @@ export function registerNextEdit(monaco: typeof Monaco, editor: Monaco.editor.IS
     open.set(false)
   }
 
+  let revision = 0
+  const invalidation = orca.plugin.on('completion.invalidated', () => {
+    revision++
+    if (shown && !shown.rename) hide()
+  })
+
   const show = (edit: NextEdit, rename: Rename | null): void => {
     const range = monaco.Range.fromPositions(model.getPositionAt(edit.start), model.getPositionAt(edit.end))
     const end = range.getEndPosition()
@@ -84,7 +91,10 @@ export function registerNextEdit(monaco: typeof Monaco, editor: Monaco.editor.IS
 
   /** What the model says comes next, shown only if the file is still what it was asked about. */
   const askModel = async (before: string, now: string): Promise<void> => {
-    if (asking || host.isProse() || (await orca.settings.get('nextEdit')) !== true) {
+    if (asking || host.isProse()) return
+    const generation = revision
+    const settings = await orca.settings.get()
+    if (generation !== revision || settings.nextEdit !== true || completionMode(settings) === 'off') {
       return
     }
     const described = describeChange(before, now, CONTEXT_LINES)
@@ -102,7 +112,7 @@ export function registerNextEdit(monaco: typeof Monaco, editor: Monaco.editor.IS
         recent: described.recent
       })
       // Why checked again: the answer is for the text as it was; the person may have typed since.
-      if (!edit || shown || model.getVersionId() !== version || edit.line < 1 || edit.line > model.getLineCount() || model.getLineContent(edit.line) !== edit.old) {
+      if (!edit || generation !== revision || shown || model.getVersionId() !== version || edit.line < 1 || edit.line > model.getLineCount() || model.getLineContent(edit.line) !== edit.old) {
         return
       }
       const splice = smallestEdit(edit.old, edit.new)
@@ -202,6 +212,7 @@ export function registerNextEdit(monaco: typeof Monaco, editor: Monaco.editor.IS
   return {
     dispose() {
       clearTimeout(timer)
+      invalidation.dispose()
       typing.dispose()
       decorations.clear()
       actions.forEach((action) => action.dispose())
